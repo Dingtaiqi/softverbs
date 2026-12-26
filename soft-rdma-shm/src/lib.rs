@@ -1,5 +1,6 @@
 //! Named shared-memory software verbs for cooperating processes.
 //! Shared pages are a trusted protocol boundary. Never attach to arbitrary names.
+mod channel;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod os;
@@ -7,6 +8,14 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 mod ring;
+pub use channel::Channel;
+
+/// # Safety
+/// All-zero memory must represent a valid value. Cross-process mutations
+/// require interior mutability and an explicit synchronization protocol.
+unsafe trait ZeroLayout {}
+// SAFETY: Layout contains only integers, atomics and synchronized cells.
+unsafe impl ZeroLayout for Layout {}
 
 use ring::{DEPTH, Ring};
 use soft_rdma_core::{
@@ -136,7 +145,7 @@ impl Layout {
 }
 
 pub struct Endpoint {
-    map: os::Mapping,
+    map: os::Mapping<Layout>,
     side: usize,
     mr: MemoryRegion,
     qp: QueuePair,
@@ -158,7 +167,7 @@ impl Endpoint {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let map = os::Mapping::map(name, side == 0)?;
+        let map = os::Mapping::<Layout>::map(name, side == 0)?;
         let layout = map.layout();
         if side == 1 {
             if layout.version.load(Acquire) != VERSION {

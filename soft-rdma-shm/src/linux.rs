@@ -1,4 +1,4 @@
-use super::Layout;
+use super::ZeroLayout;
 use std::{
     ffi::CString,
     io,
@@ -18,12 +18,12 @@ impl Drop for Name {
     }
 }
 
-pub struct Mapping {
-    ptr: NonNull<Layout>,
+pub struct Mapping<T: ZeroLayout> {
+    ptr: NonNull<T>,
     _name: Option<Name>,
 }
 
-impl Mapping {
+impl<T: ZeroLayout> Mapping<T> {
     pub fn map(name: &str, create: bool) -> io::Result<Self> {
         let path = CString::new(format!("/soft_rdma_{name}"))?;
         let flags = libc::O_RDWR
@@ -32,7 +32,7 @@ impl Mapping {
             } else {
                 0
             };
-        let n = size_of::<Layout>();
+        let n = size_of::<T>();
         // SAFETY: path is NUL terminated. Adopt the fd once and map exactly n
         // bytes. Ownership of successful mappings transfers to Mapping::drop.
         unsafe {
@@ -69,7 +69,7 @@ impl Mapping {
             })
         }
     }
-    pub fn layout(&self) -> &Layout {
+    pub fn layout(&self) -> &T {
         // SAFETY: the zero-filled layout contains only integer types, atomics,
         // and UnsafeCell. All bit patterns in the mmap are valid.
         unsafe { self.ptr.as_ref() }
@@ -113,11 +113,11 @@ impl Mapping {
         Ok(())
     }
 }
-impl Drop for Mapping {
+impl<T: ZeroLayout> Drop for Mapping<T> {
     fn drop(&mut self) {
         // SAFETY: matching call for Mapping::map, after the final borrow.
         unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), size_of::<Layout>());
+            libc::munmap(self.ptr.as_ptr().cast(), size_of::<T>());
         }
     }
 }
