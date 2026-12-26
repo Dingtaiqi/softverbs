@@ -92,3 +92,32 @@ fn full_queue_rejects_without_overwrite() {
         assert_eq!(b.poll_receive().unwrap().id, i)
     }
 }
+
+#[test]
+fn peer_cq_pressure_preserves_data_and_posted_receive() {
+    let (mut a, mut b) = pair("peer_cq");
+    a.store(0, &[7; 16]).unwrap();
+    for id in 0..64 {
+        b.post_receive(b.mr().request(id, Opcode::Recv, 16))
+            .unwrap();
+        a.post(a.mr().request(id, Opcode::Send, 16)).unwrap();
+        assert_eq!(a.poll().unwrap().status, Status::Success);
+    }
+    b.post_receive(b.mr().request(64, Opcode::Recv, 16))
+        .unwrap();
+    a.store(0, &[9; 16]).unwrap();
+    let wr = a.mr().request(64, Opcode::Send, 16);
+    a.post(wr).unwrap();
+    assert_eq!(a.poll().unwrap().status, Status::QueueFull);
+    let mut data = [0; 16];
+    b.load(0, &mut data).unwrap();
+    assert_eq!(data, [7; 16]);
+    for id in 0..64 {
+        assert_eq!(b.poll_receive().unwrap().id, id);
+    }
+    a.post(wr).unwrap();
+    assert_eq!(a.poll().unwrap().status, Status::Success);
+    assert_eq!(b.poll_receive().unwrap().id, 64);
+    b.load(0, &mut data).unwrap();
+    assert_eq!(data, [9; 16]);
+}

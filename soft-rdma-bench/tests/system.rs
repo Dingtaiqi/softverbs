@@ -30,7 +30,19 @@ fn all_benchmark_modes() {
         for mode in ["write_lat", "read_lat", "send_lat", "write_bw"] {
             let text = run(&["run", backend, mode, "64", "8"]);
             assert!(text.contains("verified=true"));
-            assert!(text.contains("p99_us="));
+            let fields: std::collections::HashMap<_, _> = text
+                .split_whitespace()
+                .map(|item| item.split_once('=').unwrap())
+                .collect();
+            let value = |key: &str| fields[key].parse::<f64>().unwrap();
+            let [p50, p95, p99, mb, rate, bytes] =
+                ["p50_us", "p95_us", "p99_us", "MB_s", "Mpps", "bytes"].map(value);
+            assert!([p50, p95, p99, mb, rate].into_iter().all(f64::is_finite));
+            assert!(p50 >= 0.0 && p50 <= p95 && p95 <= p99, "{text}");
+            assert!(mb > 0.0 && rate > 0.0 && bytes == 64.0, "{text}");
+            // MB/s and Mpps are rounded to three and six decimals respectively.
+            let rounding = 0.0005 + bytes * 0.0000005 + 1e-9;
+            assert!((mb - rate * bytes).abs() <= rounding, "{text}");
         }
     }
 }
