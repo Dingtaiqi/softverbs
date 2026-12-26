@@ -71,3 +71,35 @@ recovery, encryption or authentication is promised. Use an isolated trusted LAN.
   completion times and identify the whole-region alias optimization.
 * Run locked offline tests, rustfmt and Clippy with denied warnings. Build Windows
   x86_64 GNU binaries on Linux and rerun on the native Windows host.
+
+## SRD1 byte layout
+
+All multibyte fields are unsigned big-endian. Ranges are half-open.
+
+| Bytes | Interpretation |
+| --- | --- |
+| 0..4 | ASCII SRD1 |
+| 4 | HELLO 0, SEND 1, WRITE 3, WRITE_WITH_IMM 4, READ 5, CLOSE 6 |
+| 5..8 | reply flag, WC status number, reserved zero |
+| 8..12 | PSN, initially zero, increments modulo 2^32 after each exchange |
+| 12..16 | destination QP, requester 1 or responder 2 |
+| 16..20 | rkey, advertised by the HELLO reply |
+| 20..28 | MR-relative byte offset |
+| 28..32 | requested payload length |
+| 32..36 | immediate data |
+| 36..40 | CRC32 over bytes 0..36 followed by payload |
+| 40.. | payload on SEND/WRITE/WRITE_WITH_IMM requests and successful READ replies |
+
+The responding QP posts one receive and reposts after each successful SEND or
+WRITE_WITH_IMM. The software completion records the immediate data separately.
+A malformed datagram or an out-of-sequence reply terminates the session.
+Permission and bounds failures produce status replies while preserving the MR.
+
+## Windows buffer ownership
+
+RIO owns separate RX and TX buffers and completion queues. A buffer is stable
+from registration through completion. The receive is posted before the first
+send and rearmed after each receive. On teardown the socket closes first,
+then outstanding CQEs are drained before deregistration. If cancellation
+cannot be confirmed, the affected allocation is retained until process exit
+to avoid invalidating a live kernel I/O buffer.
