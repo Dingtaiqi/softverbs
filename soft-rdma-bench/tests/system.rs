@@ -46,3 +46,37 @@ fn all_benchmark_modes() {
         }
     }
 }
+
+#[test]
+fn srd2_mixed_csv_is_per_operation_and_reports_tail_latency() {
+    let backends = &[
+        "shm",
+        "udp",
+        "tcp",
+        #[cfg(windows)]
+        "rio",
+    ];
+    for backend in backends {
+        let csv = run(&["soak", backend, "128", "4097", "4"]);
+        let mut rows = csv.lines();
+        assert!(rows.next().unwrap().contains("p99_9_us"));
+        for (op, count) in [
+            ("mixed", "128"),
+            ("write", "32"),
+            ("read", "64"),
+            ("send", "32"),
+        ] {
+            let cols: Vec<_> = rows.next().unwrap().split(',').collect();
+            assert_eq!(cols[..6], [*backend, "soak", "4", "4097", op, count]);
+            let q: Vec<f64> = cols[7..=11].iter().map(|v| v.parse().unwrap()).collect();
+            assert!(q.is_sorted() && q[0] > 0.0);
+        }
+        assert!(rows.next().is_none());
+    }
+}
+
+#[test]
+fn srd2_faults_and_process_exit() {
+    let csv = run(&["regress", "udp"]);
+    assert!(csv.contains("udp,fault,1,1048589,mixed,8,"));
+}

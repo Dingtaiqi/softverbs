@@ -66,3 +66,73 @@ fn simultaneous_queues_large_send_read_and_key_revocation() -> io::Result<()> {
     assert_eq!(report.remaining, (0, 0, 0, 0, 0));
     Ok(())
 }
+
+#[test]
+fn immediate_errors_leave_receive_intact_and_read_only_keys_cannot_post() -> io::Result<()> {
+    let (a, b) = Socket::pair("udp")?;
+    let peer = thread::spawn(move || v2::serve(b, Access::ALL));
+    let c = Client::connect(a)?;
+    let mut q = c.open()?;
+    let mut memory = Registry::default();
+    let src = memory.register(4, Access::ALL).unwrap();
+    let sg = [src.sge(0, 4)];
+    let read_only = c.register(4, Access::REMOTE_READ)?;
+    let dst = c.register(4, Access::ALL)?;
+    let mut receive = RemoteSge {
+        rkey: read_only.rkey,
+        offset: 0,
+        len: 4,
+    };
+    assert!(matches!(
+        q.post_receive(999, &[receive]),
+        Err(Fault::Work(Status::RemAccessErr))
+    ));
+    receive.rkey = dst.rkey;
+    q.post_receive(17, &[receive])?;
+    assert!(matches!(q.close(), Err(Fault::Work(Status::InvalidState))));
+    let mut wr = src.request(5, Opcode::RdmaWriteWithImm, 4);
+    wr.immediate = 123;
+    wr.rkey = read_only.rkey;
+    assert_eq!(q.submit(&mut memory, wr, &sg)?.status, Status::RemAccessErr);
+    wr.rkey = dst.rkey;
+    wr.remote_offset = u64::MAX;
+    assert_eq!(q.submit(&mut memory, wr, &sg)?.bytes, 0);
+    wr.remote_offset = 0;
+    assert_eq!(q.submit(&mut memory, wr, &sg)?.bytes, 4);
+    let wc = q.poll_receive()?;
+    assert_eq!((wc.id, wc.immediate), (17, Some(123)));
+    q.close()?;
+    c.deregister(read_only.rkey)?;
+    c.deregister(dst.rkey)?;
+    c.finish()?;
+    let stats = peer.join().unwrap()?;
+    assert_eq!(stats.operations, 1);
+    assert_eq!(stats.receives, 1);
+    Ok(())
+}
+
+#[test]
+fn tcp_keeps_partial_prefix_and_body_on_timeout() -> io::Result<()> {
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+    };
+    use v2::Transport;
+    let listen = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut tx = TcpStream::connect(listen.local_addr()?)?;
+    let mut rx = v2::Stream::new(listen.accept()?.0)?;
+    let mut out = [0; 8];
+    for part in [&[0][..], &[4, b'a', b'b'][..]] {
+        tx.write_all(part)?;
+        assert!(matches!(
+            rx.receive(&mut out, Duration::from_millis(10))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+    }
+    tx.write_all(b"cd")?;
+    assert_eq!(rx.receive(&mut out, Duration::from_secs(1))?, 4);
+    assert_eq!(&out[..4], b"abcd");
+    Ok(())
+}

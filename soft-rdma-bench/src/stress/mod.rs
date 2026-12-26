@@ -158,7 +158,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn run(&self) -> io::Result<()> {
-        let (peer, client) = Peer::connect(self.backend, self.inject)?;
+        let (peer, client) = Peer::connect(self.backend, self.inject, None)?;
         if self.inject {
             thread::sleep(Duration::from_millis(550));
         }
@@ -287,18 +287,36 @@ pub(super) fn soak(backend: &str, count: &str, rest: &[&str]) -> io::Result<()> 
 }
 
 fn crash(backend: &str, idle: bool) -> io::Result<()> {
-    let (mut peer, c) = Peer::connect(backend, false)?;
-    let mut task = Task::create(c.clone(), 128)?;
-    task.mix(4)?;
-    let start = Instant::now();
-    peer.crash()?;
-    if idle {
+    let (hit, wait) = std::sync::mpsc::sync_channel(1);
+    let (resume, go) = std::sync::mpsc::sync_channel(1);
+    let cut = (!idle).then_some(process::Cut { hit, resume: go });
+    let (mut peer, c) = Peer::connect(backend, false, cut)?;
+    let mut task = Task::create(c.clone(), if idle { 128 } else { 1_048_589 })?;
+    let start = if idle {
+        task.mix(4)?;
+        let start = Instant::now();
+        peer.crash()?;
         while !c.is_closed() && start.elapsed() < Duration::from_secs(6) {
             thread::sleep(Duration::from_millis(5));
         }
+        start
     } else {
-        check(task.mix(4).is_err(), "work completed after crash")?;
-    }
+        thread::scope(|scope| -> io::Result<_> {
+            let posted = scope.spawn(|| task.mix(4));
+            wait.recv_timeout(Duration::from_secs(4))
+                .map_err(|_| io::Error::other("no initial WRITE fragment"))?;
+            let start = Instant::now();
+            peer.crash()?;
+            resume
+                .send(())
+                .map_err(|_| io::Error::other("peer crash barrier"))?;
+            check(
+                posted.join().unwrap().is_err(),
+                "in-flight WRITE completed after crash",
+            )?;
+            Ok(start)
+        })?
+    };
     let limit = Instant::now();
     while !c.is_closed() && limit.elapsed() < Duration::from_millis(100) {
         thread::yield_now();
@@ -308,7 +326,8 @@ fn crash(backend: &str, idle: bool) -> io::Result<()> {
         "session remained usable after crash",
     )?;
     eprintln!(
-        "crash backend={backend} idle={idle} closed_ms={} reuse_rejected=true",
+        "crash backend={backend} idle={idle} mid_write={} closed_ms={} reuse_rejected=true",
+        !idle,
         start.elapsed().as_millis()
     );
     drop(task);

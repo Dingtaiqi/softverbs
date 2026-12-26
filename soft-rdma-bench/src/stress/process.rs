@@ -21,25 +21,29 @@ struct Injection {
     reordered: u8,
     duplicates: u32,
     corrupted: u8,
+    fin_sent: bool,
+    control_loss: u8,
 }
 
 impl Injection {
     fn validate(self) -> io::Result<()> {
         eprintln!(
-            "faults pid={} data_dropped={} ack_dropped={} reordered={} duplicated={} crc_corrupted={}",
+            "faults pid={} data_dropped={} ack_dropped={} reordered={} duplicated={} crc_corrupted={} control_loss={}",
             std::process::id(),
             self.dropped,
             self.ack_loss,
             self.reordered,
             self.duplicates,
-            self.corrupted
+            self.corrupted,
+            self.control_loss
         );
         check(
             self.dropped == 3
                 && self.ack_loss == 1
                 && self.reordered == 1
                 && self.duplicates >= 2
-                && self.corrupted == 1,
+                && self.corrupted == 1
+                && self.control_loss == 1,
             "incomplete on-path fault coverage",
         )
     }
@@ -48,19 +52,49 @@ impl Injection {
 /// Faults are applied to complete wire frames on the sender side, then sent on
 /// the real socket or mapping. Both the client and responder use this adapter.
 struct Link {
+    cut: Option<Cut>,
     io: Box<dyn Transport>,
     fault: Option<Shared>,
     held: Option<Vec<u8>>,
 }
 
+pub(super) struct Cut {
+    pub hit: std::sync::mpsc::SyncSender<()>,
+    pub resume: std::sync::mpsc::Receiver<()>,
+}
+
 impl Transport for Link {
     fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+        // The crash regression kills the actual process after sending the
+        // first fragment, before issuing any of the remaining WRITE frames.
+        if packet.len() > 1000
+            && let Some(cut) = self.cut.take()
+        {
+            self.io.transmit(packet)?;
+            cut.hit.send(()).map_err(|_| ErrorKind::BrokenPipe)?;
+            cut.resume
+                .recv_timeout(Duration::from_secs(4))
+                .map_err(|_| ErrorKind::TimedOut)?;
+            return Ok(());
+        }
         let Some(fault) = self.fault.as_ref() else {
             return self.io.transmit(packet);
         };
         let mut f = fault.lock().unwrap();
         let n = u32::from_be_bytes(packet[28..32].try_into().unwrap()) as usize;
         let i = u16::from_be_bytes([packet[32], packet[33]]) as usize;
+        if packet[16..20] == [0; 4] {
+            // Lose the first HELLO response and the first final FIN ACK.
+            if packet[4..6] == [0, 0] && packet[40..] == [6] {
+                f.fin_sent = true;
+            }
+            let hello = packet[4..6] == [1, 0] && packet[20..28] == [0; 8];
+            let fin = f.fin_sent && packet[4..6] == [0, 1];
+            if f.control_loss == 0 && (hello || fin) {
+                f.control_loss = 1;
+                return Ok(());
+            }
+        }
         if n > 100_000 {
             if packet[5] == 1 {
                 if f.ack_loss == 0 {
@@ -115,6 +149,7 @@ fn link(io: Box<dyn Transport>, inject: bool) -> (Link, Option<Shared>) {
             io,
             fault: fault.clone(),
             held: None,
+            cut: None,
         },
         fault,
     )
@@ -154,6 +189,7 @@ pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::R
 
 pub(super) struct Peer {
     child: Child,
+    cut: Option<Cut>,
     faults: Option<Shared>,
 }
 
@@ -167,7 +203,7 @@ impl Drop for Peer {
 }
 
 impl Peer {
-    pub fn connect(backend: &str, inject: bool) -> io::Result<(Self, Client)> {
+    pub fn connect(backend: &str, inject: bool, cut: Option<Cut>) -> io::Result<(Self, Client)> {
         let listener = TcpListener::bind(local(0))?;
         let name = super::super::unique();
         let mapping = if backend == "shm" {
@@ -198,6 +234,7 @@ impl Peer {
             .spawn()?;
         let mut peer = Self {
             child,
+            cut,
             faults: None,
         };
         let start = Instant::now();
@@ -235,7 +272,8 @@ impl Peer {
         }
     }
     fn start(mut self, io: Box<dyn Transport>, inject: bool) -> io::Result<(Self, Client)> {
-        let (endpoint, stats) = link(io, inject);
+        let (mut endpoint, stats) = link(io, inject);
+        endpoint.cut = self.cut.take();
         self.faults = stats;
         let client = Client::connect(endpoint)?;
         Ok((self, client))

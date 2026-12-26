@@ -124,6 +124,27 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
             let _ = answer.send(bytes);
         }
         if j.opcode == FIN {
+            // Stay available for duplicate FIN replies if the final ACK was
+            // lost. TCP/SHM normally report EOF as soon as the peer closes.
+            let until = Instant::now() + Duration::from_millis(100);
+            while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                match read_frame(&mut io, &mut buf, remaining) {
+                    Ok(Some((old, body)))
+                        if old.reply
+                            && old.epoch == epoch
+                            && old.qp == 0
+                            && old.start == f.start
+                            && !old.ack =>
+                    {
+                        let _ = lanes
+                            .get_mut(&0)
+                            .unwrap()
+                            .accept(old, body, &mut io, &mut stats);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
             return Ok(stats);
         }
     }

@@ -206,7 +206,7 @@ impl Verbs {
         Ok(mr.sge(offset, len))
     }
     pub fn open(&mut self) -> Result<u32, Status> {
-        if self.lanes.len() >= MAX_QPS {
+        if self.lanes.len() >= MAX_QPS || self.next >= u32::MAX - 1 {
             return Err(Status::QueueFull);
         }
         self.next = self.next.checked_add(1).ok_or(Status::QueueFull)?;

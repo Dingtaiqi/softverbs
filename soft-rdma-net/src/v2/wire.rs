@@ -62,7 +62,11 @@ impl Frame {
             return None;
         }
         if f.ack {
-            if f.i > count || p.len() != HEADER || f.mask >> WINDOW != 0 || f.mask & 1 != 0 {
+            if f.i > count
+                || p.len() != HEADER
+                || f.mask >> WINDOW.min(count - f.i) != 0
+                || f.mask & 1 != 0
+            {
                 return None;
             }
         } else if f.mask != 0
@@ -307,5 +311,118 @@ impl Lane {
             stats.reassembled += 1;
         }
         Ok(Some(std::mem::take(&mut self.rx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Socket;
+
+    fn packet() -> Frame {
+        Frame {
+            epoch: 7,
+            qp: 2,
+            reply: false,
+            ack: false,
+            start: 0,
+            len: 5,
+            i: 0,
+            mask: 0,
+        }
+    }
+
+    #[test]
+    fn reject_truncation_crc_reserved_fields_and_impossible_ack() -> io::Result<()> {
+        let (mut a, mut b) = Socket::pair("udp")?;
+        let mut buf = [0; PACKET];
+        let mut stats = Stats::default();
+        packet().send(&mut a, b"hello", &mut stats)?;
+        let n = b.receive(&mut buf, Duration::from_secs(1))?;
+        assert_eq!(Frame::decode(&buf[..n]).unwrap().1, b"hello");
+        for i in 0..n {
+            assert!(Frame::decode(&buf[..i]).is_none());
+            buf[i] ^= 1;
+            assert!(Frame::decode(&buf[..n]).is_none());
+            buf[i] ^= 1;
+        }
+        for f in [
+            Frame {
+                ack: true,
+                i: 1,
+                mask: 2,
+                ..packet()
+            },
+            Frame {
+                ack: true,
+                i: 2,
+                ..packet()
+            },
+            Frame {
+                ack: true,
+                start: u64::MAX,
+                ..packet()
+            },
+            Frame {
+                ack: true,
+                epoch: 0,
+                ..packet()
+            },
+        ] {
+            f.send(&mut a, &[], &mut stats)?;
+            let n = b.receive(&mut buf, Duration::from_secs(1))?;
+            assert!(Frame::decode(&buf[..n]).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selective_ack_never_slides_past_hole_or_retransmits_sacked_frames() -> io::Result<()> {
+        let (mut a, mut b) = Socket::pair("udp")?;
+        let mut stats = Stats::default();
+        let mut lane = Lane::default();
+        lane.start(
+            1,
+            1,
+            false,
+            vec![42; CHUNK * (WINDOW + 1)],
+            &mut a,
+            &mut stats,
+        )?;
+        let mut buf = [0; PACKET];
+        for i in 0..WINDOW {
+            let n = b.receive(&mut buf, Duration::from_secs(1))?;
+            assert_eq!(Frame::decode(&buf[..n]).unwrap().0.i, i);
+        }
+        let tx = lane.tx.as_mut().unwrap();
+        let ack = Frame {
+            reply: true,
+            ack: true,
+            mask: (1 << WINDOW) - 2,
+            ..tx.header
+        };
+        tx.acknowledge(ack, &mut stats);
+        assert_eq!(stats.sack_hits, WINDOW as u64 - 1);
+        assert_eq!(tx.base, 0);
+        for slot in &mut tx.slots {
+            slot.deadline = Instant::now();
+        }
+        tx.send_window(&mut a, &mut stats)?;
+        assert_eq!(stats.retransmits, 1);
+        let n = b.receive(&mut buf, Duration::from_secs(1))?;
+        assert_eq!(Frame::decode(&buf[..n]).unwrap().0.i, 0);
+        tx.acknowledge(
+            Frame {
+                i: 1,
+                mask: 0,
+                ..ack
+            },
+            &mut stats,
+        );
+        assert_eq!(tx.base, WINDOW);
+        tx.send_window(&mut a, &mut stats)?;
+        let n = b.receive(&mut buf, Duration::from_secs(1))?;
+        assert_eq!(Frame::decode(&buf[..n]).unwrap().0.i, WINDOW);
+        Ok(())
     }
 }
