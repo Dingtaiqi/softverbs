@@ -9,3 +9,6 @@ rust-version.workspace = true
 soft-rdma-core.workspace = true
 soft-rdma-shm.workspace = true
 soft-rdma-net.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

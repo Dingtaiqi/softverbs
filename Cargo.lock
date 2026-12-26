@@ -30,6 +30,7 @@ dependencies = [
  "soft-rdma-core",
  "soft-rdma-net",
  "soft-rdma-shm",
+ "windows-sys",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
 //! Per-operation software RDMA microbenchmarks. See README for timing boundaries.
+mod stress;
 mod verify;
 use soft_rdma_core::{Access, Opcode, Status};
 use soft_rdma_net::{Client, MAX_PAYLOAD, Socket, serve};
@@ -273,7 +274,9 @@ struct Stats {
     mpps: f64,
 }
 
-const HELP:&str="soft-rdma-bench verify [shm|udp|rio]
+const HELP:&str="soft-rdma-bench soak <shm|udp|rio|tcp> <count> [bytes] [qps]
+soft-rdma-bench regress <shm|udp|rio|tcp>
+soft-rdma-bench verify [shm|udp|rio]
 soft-rdma-bench run <shm|shm-copy|udp|rio|tcp> <write_lat|read_lat|send_lat|write_bw> <bytes> <iterations>
 soft-rdma-bench serve <udp|rio> <local-ip:port> <peer-ip:port>
 soft-rdma-bench client <udp|rio> <local-ip:port> <peer-ip:port> <mode> <bytes> <iterations>";
@@ -290,6 +293,9 @@ fn main() -> io::Result<()> {
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["--help"] | ["-h"] | [] => println!("{HELP}"),
+        ["v2-peer", backend, port, addr, mode] => stress::worker(backend, port, addr, mode)?,
+        ["soak", backend, count, rest @ ..] => stress::soak(backend, count, rest)?,
+        ["regress", backend] => stress::regress(backend)?,
         ["verify"] => {
             verify::shm()?;
             verify::network("udp")?;

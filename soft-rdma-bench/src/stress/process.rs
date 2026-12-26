@@ -1,0 +1,278 @@
+use super::*;
+use soft_rdma_core::verbs::Transport;
+use soft_rdma_net::Socket;
+use soft_rdma_shm::Channel;
+use std::{
+    io::{ErrorKind, Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+};
+
+fn local(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+}
+
+type Shared = Arc<Mutex<Injection>>;
+#[derive(Default, Debug, Clone, Copy)]
+struct Injection {
+    dropped: u8,
+    ack_loss: u8,
+    reordered: u8,
+    duplicates: u32,
+    corrupted: u8,
+}
+
+impl Injection {
+    fn validate(self) -> io::Result<()> {
+        eprintln!(
+            "faults pid={} data_dropped={} ack_dropped={} reordered={} duplicated={} crc_corrupted={}",
+            std::process::id(),
+            self.dropped,
+            self.ack_loss,
+            self.reordered,
+            self.duplicates,
+            self.corrupted
+        );
+        check(
+            self.dropped == 3
+                && self.ack_loss == 1
+                && self.reordered == 1
+                && self.duplicates >= 2
+                && self.corrupted == 1,
+            "incomplete on-path fault coverage",
+        )
+    }
+}
+
+/// Faults are applied to complete wire frames on the sender side, then sent on
+/// the real socket or mapping. Both the client and responder use this adapter.
+struct Link {
+    io: Box<dyn Transport>,
+    fault: Option<Shared>,
+    held: Option<Vec<u8>>,
+}
+
+impl Transport for Link {
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+        let Some(fault) = self.fault.as_ref() else {
+            return self.io.transmit(packet);
+        };
+        let mut f = fault.lock().unwrap();
+        let n = u32::from_be_bytes(packet[28..32].try_into().unwrap()) as usize;
+        let i = u16::from_be_bytes([packet[32], packet[33]]) as usize;
+        if n > 100_000 {
+            if packet[5] == 1 {
+                if f.ack_loss == 0 {
+                    f.ack_loss += 1;
+                    return Ok(());
+                }
+            } else {
+                match i {
+                    2 if f.dropped < 3 => {
+                        f.dropped += 1;
+                        return Ok(());
+                    }
+                    3 if f.reordered == 0 => {
+                        self.held = Some(packet.to_vec());
+                        return Ok(());
+                    }
+                    4 if self.held.is_some() => {
+                        self.io.transmit(packet)?;
+                        self.io.transmit(&self.held.take().unwrap())?;
+                        f.reordered += 1;
+                        return Ok(());
+                    }
+                    6 if f.corrupted == 0 => {
+                        f.corrupted += 1;
+                        let mut bad = packet.to_vec();
+                        bad[40] ^= 1;
+                        return self.io.transmit(&bad);
+                    }
+                    5 => {
+                        self.io.transmit(packet)?;
+                        f.duplicates += 1;
+                    }
+                    _ if i + 1 == n.div_ceil(1200) => {
+                        self.io.transmit(packet)?;
+                        f.duplicates += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.io.transmit(packet)
+    }
+    fn receive(&mut self, into: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.io.receive(into, timeout)
+    }
+}
+
+fn link(io: Box<dyn Transport>, inject: bool) -> (Link, Option<Shared>) {
+    let fault = inject.then(|| Arc::new(Mutex::new(Injection::default())));
+    (
+        Link {
+            io,
+            fault: fault.clone(),
+            held: None,
+        },
+        fault,
+    )
+}
+
+pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::Result<()> {
+    let mut control =
+        TcpStream::connect_timeout(&local(parse(port)?).into(), Duration::from_secs(4))?;
+    let io: Box<dyn Transport> = match backend {
+        "shm" => Box::new(Channel::open(peer)?),
+        "tcp" => Box::new(v2::Stream::new(control.try_clone()?)?),
+        _ => {
+            let mut s = Socket::bind(backend, local(0))?;
+            s.connect(local(parse(peer)?))?;
+            control.write_all(&s.local_addr()?.port().to_be_bytes())?;
+            Box::new(s)
+        }
+    };
+    control.write_all(b"OK")?;
+    drop(control);
+    let (endpoint, stats) = link(io, mode == "inject");
+    let result = v2::serve(endpoint, Access::ALL)?;
+    if let Some(f) = stats {
+        f.lock().unwrap().validate()?;
+    }
+    resources::released()?;
+    check(
+        result.remaining == (0, 0, 0, 0, 0),
+        "live peer verbs at close",
+    )?;
+    if mode == "inject" {
+        validate_recovery(&result)?;
+    }
+    println!("{} {} {result:?}", result.operations, result.receives);
+    Ok(())
+}
+
+pub(super) struct Peer {
+    child: Child,
+    faults: Option<Shared>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Peer {
+    pub fn connect(backend: &str, inject: bool) -> io::Result<(Self, Client)> {
+        let listener = TcpListener::bind(local(0))?;
+        let name = super::super::unique();
+        let mapping = if backend == "shm" {
+            Some(Channel::create(&name)?)
+        } else {
+            None
+        };
+        let socket = match backend {
+            "udp" | "rio" => Some(Socket::bind(backend, local(0))?),
+            "shm" | "tcp" => None,
+            _ => return Err(io::Error::other("backend must be shm, udp, rio or tcp")),
+        };
+        let address = if let Some(s) = &socket {
+            s.local_addr()?.port().to_string()
+        } else {
+            name
+        };
+        let child = Command::new(std::env::current_exe()?)
+            .args([
+                "v2-peer",
+                backend,
+                &listener.local_addr()?.port().to_string(),
+                &address,
+                if inject { "inject" } else { "normal" },
+            ])
+            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .spawn()?;
+        let mut peer = Self {
+            child,
+            faults: None,
+        };
+        let start = Instant::now();
+        listener.set_nonblocking(true)?;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    check(peer.child.try_wait()?.is_none(), "peer exited before ready")?;
+                    check(
+                        start.elapsed() < Duration::from_secs(8),
+                        "peer startup timeout",
+                    )?;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut word = [0u8; 2];
+        if let Some(mut s) = socket {
+            stream.read_exact(&mut word)?;
+            s.connect(local(u16::from_be_bytes(word)))?;
+            stream.read_exact(&mut word)?;
+            check(&word == b"OK", "peer startup")?;
+            return peer.start(Box::new(s), inject);
+        }
+        stream.read_exact(&mut word)?;
+        check(&word == b"OK", "peer startup")?;
+        if let Some(m) = mapping {
+            peer.start(Box::new(m), inject)
+        } else {
+            peer.start(Box::new(v2::Stream::new(stream)?), inject)
+        }
+    }
+    fn start(mut self, io: Box<dyn Transport>, inject: bool) -> io::Result<(Self, Client)> {
+        let (endpoint, stats) = link(io, inject);
+        self.faults = stats;
+        let client = Client::connect(endpoint)?;
+        Ok((self, client))
+    }
+    pub fn verify(mut self, stats: &v2::Stats, verbose: bool) -> io::Result<()> {
+        if let Some(f) = self.faults.take() {
+            f.lock().unwrap().validate()?;
+        }
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            check(
+                start.elapsed() < Duration::from_secs(6),
+                "peer shutdown timeout",
+            )?;
+            thread::sleep(Duration::from_millis(2));
+        };
+        check(status.success(), "peer returned failure")?;
+        let mut report = String::new();
+        self.child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut report)?;
+        check(
+            report.starts_with(&format!("{} {} ", stats.operations, stats.receives)),
+            "peer completion totals differ",
+        )?;
+        if verbose {
+            eprintln!("peer_pid={} peer={}", self.child.id(), report.trim());
+        }
+        Ok(())
+    }
+    pub fn crash(&mut self) -> io::Result<()> {
+        self.child.kill()?;
+        check(!self.child.wait()?.success(), "peer did not exit abruptly")
+    }
+}
