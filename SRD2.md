@@ -66,7 +66,7 @@ if ($p.ExitCode -ne 0) { throw "RIO failed with exit code $($p.ExitCode)" }
 
 `regress BACKEND` exercises 1,048,589-byte operations and applies deterministic
 faults after encoding on each actual outbound path. Both directions discard
-three consecutive attempts at fragment 2, lose one selective ACK, hold fragment
+three consecutive attempts at fragment 2, lose one cumulative ACK and one selective ACK with a nonzero bitmap, hold fragment
 3 until after 4, duplicate fragment 5 and the final fragment, and flip a payload
 bit after CRC calculation. The responder loses the initial HELLO reply and the
 requester loses the first FIN acknowledgment. Recovery requires selective ACK

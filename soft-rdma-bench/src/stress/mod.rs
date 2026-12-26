@@ -302,7 +302,16 @@ fn crash(backend: &str, idle: bool) -> io::Result<()> {
         start
     } else {
         thread::scope(|scope| -> io::Result<_> {
-            let posted = scope.spawn(|| task.mix(4));
+            // Isolate the single interrupted WRITE. An unrelated READ or a
+            // later CQ check must not mask a false successful completion.
+            task.data.fill(0x5e);
+            task.memory.scatter(&task.sg, &task.data).map_err(status)?;
+            let mut wr = task.local[0].request(7, Opcode::RdmaWrite, task.data.len() as u32);
+            wr.rkey = task.remote;
+            wr.remote_offset = 17;
+            let task_ref = &mut task;
+            let posted =
+                scope.spawn(move || task_ref.q.submit(&mut task_ref.memory, wr, &task_ref.sg));
             wait.recv_timeout(Duration::from_secs(4))
                 .map_err(|_| io::Error::other("no initial WRITE fragment"))?;
             let start = Instant::now();
@@ -310,10 +319,16 @@ fn crash(backend: &str, idle: bool) -> io::Result<()> {
             resume
                 .send(())
                 .map_err(|_| io::Error::other("peer crash barrier"))?;
-            check(
-                posted.join().unwrap().is_err(),
-                "in-flight WRITE completed after crash",
-            )?;
+            let Err(error) = posted
+                .join()
+                .map_err(|_| io::Error::other("submitter panic"))?
+            else {
+                return Err(io::Error::other("in-flight WRITE completed after crash"));
+            };
+            eprintln!(
+                "interrupted WRITE id=7 result=transport_error kind={:?}",
+                error.kind()
+            );
             Ok(start)
         })?
     };

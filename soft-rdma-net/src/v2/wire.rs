@@ -426,3 +426,123 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    #[derive(Default)]
+    struct Capture(Vec<Vec<u8>>);
+    impl Transport for Capture {
+        fn transmit(&mut self, data: &[u8]) -> io::Result<()> {
+            self.0.push(data.to_vec());
+            Ok(())
+        }
+        fn receive(&mut self, _: &mut [u8], _: Duration) -> io::Result<usize> {
+            unreachable!()
+        }
+    }
+    fn frame() -> Frame {
+        Frame {
+            epoch: 1,
+            qp: 1,
+            reply: false,
+            ack: false,
+            start: 0,
+            len: 1,
+            i: 0,
+            mask: 0,
+        }
+    }
+    #[test]
+    fn outside_sent_ack_does_not_advance() {
+        let (mut io, mut stats, mut lane) = (Capture::default(), Stats::default(), Lane::default());
+        lane.start(1, 1, false, vec![4; CHUNK * 13], &mut io, &mut stats)
+            .unwrap();
+        assert_eq!(io.0.len(), 12);
+        let f = Frame {
+            reply: true,
+            ack: true,
+            i: 13,
+            ..lane.tx.as_ref().unwrap().header
+        };
+        lane.accept(f, &[], &mut io, &mut stats).unwrap();
+        assert_eq!(lane.tx.as_ref().unwrap().base, 0);
+        assert_eq!(lane.tx.as_ref().unwrap().slots.len(), 12);
+    }
+    #[test]
+    fn reject_outside_receive_window() {
+        let (mut io, mut stats, mut lane) = (Capture::default(), Stats::default(), Lane::default());
+        let f = Frame {
+            i: 12,
+            len: CHUNK * 13,
+            ..frame()
+        };
+        assert!(
+            lane.accept(f, &[5; CHUNK], &mut io, &mut stats)
+                .unwrap()
+                .is_none()
+        );
+        let (ack, _) = Frame::decode(io.0.last().unwrap()).unwrap();
+        assert!(ack.ack);
+        assert_eq!((ack.i, ack.mask), (0, 0));
+        assert!(lane.rx.is_empty());
+    }
+    #[test]
+    fn idempotent_single_request_and_reack() {
+        let (mut io, mut stats, mut lane) = (Capture::default(), Stats::default(), Lane::default());
+        let f = frame();
+        assert_eq!(
+            lane.accept(f, &[12], &mut io, &mut stats).unwrap(),
+            Some(vec![12])
+        );
+        lane.start(1, 1, true, vec![0, 9], &mut io, &mut stats)
+            .unwrap();
+        assert_eq!(lane.accept(f, &[12], &mut io, &mut stats).unwrap(), None);
+        assert_eq!(stats.duplicates, 1);
+        let (ack, _) = Frame::decode(io.0.last().unwrap()).unwrap();
+        assert!(ack.ack);
+        assert_eq!(ack.i, 1);
+        assert_eq!(lane.tx.as_ref().unwrap().payload, [0, 9]);
+    }
+    #[test]
+    fn expire_partial_assembly() {
+        let (mut io, mut stats, mut lane) = (Capture::default(), Stats::default(), Lane::default());
+        let f = Frame {
+            i: 1,
+            len: CHUNK + 1,
+            ..frame()
+        };
+        assert_eq!(lane.accept(f, &[9], &mut io, &mut stats).unwrap(), None);
+        assert!(lane.partial_since.is_some());
+        lane.partial_since = Some(Instant::now() - Duration::from_secs(16));
+        let mut wait = Duration::from_millis(250);
+        assert_eq!(
+            lane.tick(&mut io, &mut stats, &mut wait)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut
+        );
+    }
+    #[test]
+    fn backoff_cap_and_retry_budget() {
+        let (mut io, mut stats, mut lane) = (Capture::default(), Stats::default(), Lane::default());
+        lane.start(1, 1, false, vec![1], &mut io, &mut stats)
+            .unwrap();
+        let tx = lane.tx.as_mut().unwrap();
+        assert_eq!(stats.max_rto_ms, 8);
+        for rto in [16, 32, 64, 128, 256, 512, 512, 512] {
+            tx.slots[0].deadline = Instant::now();
+            let t = Instant::now();
+            tx.send_window(&mut io, &mut stats).unwrap();
+            assert!(tx.slots[0].deadline >= t + Duration::from_millis(rto));
+            assert!(tx.slots[0].deadline <= Instant::now() + Duration::from_millis(rto));
+            assert_eq!(stats.max_rto_ms, rto);
+        }
+        tx.slots[0].deadline = Instant::now();
+        assert_eq!(
+            tx.send_window(&mut io, &mut stats).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(io.0.len(), 9);
+    }
+}

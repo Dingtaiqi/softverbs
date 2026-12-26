@@ -360,3 +360,69 @@ mod tests {
         assert_eq!(v.allocated(), (0, 0, 0, 0, 0));
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    #[test]
+    fn thirty_two_sge_limit() {
+        let mut registry = Registry::default();
+        let mr = registry.register(1, Access::ALL).unwrap();
+        assert_eq!(registry.validate(&[mr.sge(0, 1); 32], Opcode::Send), Ok(32));
+        assert_eq!(
+            registry.validate(&[mr.sge(0, 1); 33], Opcode::Send),
+            Err(Status::LocalLengthErr)
+        );
+    }
+    #[test]
+    fn four_mib_inclusive() {
+        let mut registry = Registry::default();
+        let mr = registry.register(4_194_305, Access::ALL).unwrap();
+        assert_eq!(
+            registry.validate(
+                &[mr.sge(0, 2_097_152), mr.sge(2_097_152, 2_097_152)],
+                Opcode::Send
+            ),
+            Ok(4_194_304)
+        );
+        assert_eq!(
+            registry.validate(
+                &[mr.sge(0, 2_097_152), mr.sge(2_097_152, 2_097_153)],
+                Opcode::Send
+            ),
+            Err(Status::LocalLengthErr)
+        );
+    }
+    #[test]
+    fn cq_pressure_preserves_payload_and_receive() {
+        let mut v = Verbs::default();
+        let mr = v.register(1, Access::ALL).unwrap();
+        let q = v.open().unwrap();
+        let sg = v.receive_sge(mr.rkey, 0, 1).unwrap();
+        let mut wr = v
+            .memory
+            .resolve(mr.rkey)
+            .unwrap()
+            .request(0, Opcode::Send, 1);
+        wr.rkey = mr.rkey;
+        for i in 0..64 {
+            v.post_receive(q, i, vec![sg]).unwrap();
+        }
+        assert_eq!(v.post_receive(q, 64, vec![sg]), Err(Status::QueueFull));
+        for i in 0..64 {
+            v.execute(q, wr, &[i]).unwrap();
+        }
+        v.post_receive(q, 64, vec![sg]).unwrap();
+        assert_eq!(v.execute(q, wr, &[99]), Err(Status::QueueFull));
+        assert_eq!(v.memory.gather(&[sg]).unwrap(), [63]);
+        assert_eq!(v.allocated(), (1, 1, 1, 1, 64));
+        assert_eq!(v.poll(q).unwrap().id, 0);
+        v.execute(q, wr, &[99]).unwrap();
+        for i in 1..=64 {
+            assert_eq!(v.poll(q).unwrap().id, i);
+        }
+        assert_eq!(v.memory.gather(&[sg]).unwrap(), [99]);
+        v.close(q).unwrap();
+        v.deregister(mr.rkey).unwrap();
+    }
+}

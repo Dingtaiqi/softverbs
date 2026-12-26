@@ -18,6 +18,8 @@ type Shared = Arc<Mutex<Injection>>;
 struct Injection {
     dropped: u8,
     ack_loss: u8,
+    sack_mask: u16,
+    sack_base: usize,
     reordered: u8,
     duplicates: u32,
     corrupted: u8,
@@ -28,10 +30,13 @@ struct Injection {
 impl Injection {
     fn validate(self) -> io::Result<()> {
         eprintln!(
-            "faults pid={} data_dropped={} ack_dropped={} reordered={} duplicated={} crc_corrupted={} control_loss={}",
+            "faults pid={} data_dropped={} cumulative_ack_dropped={} sack_dropped={} sack_base={} sack_mask={:#06x} reordered={} duplicated={} crc_corrupted={} control_loss={}",
             std::process::id(),
             self.dropped,
             self.ack_loss,
+            u8::from(self.sack_mask != 0),
+            self.sack_base,
+            self.sack_mask,
             self.reordered,
             self.duplicates,
             self.corrupted,
@@ -40,6 +45,7 @@ impl Injection {
         check(
             self.dropped == 3
                 && self.ack_loss == 1
+                && self.sack_mask != 0
                 && self.reordered == 1
                 && self.duplicates >= 2
                 && self.corrupted == 1
@@ -97,7 +103,15 @@ impl Transport for Link {
         }
         if n > 100_000 {
             if packet[5] == 1 {
-                if f.ack_loss == 0 {
+                // Lose a genuinely selective ACK as well as a plain
+                // cumulative one. The first ACK normally has no gap.
+                let mask = u16::from_be_bytes([packet[34], packet[35]]);
+                if mask != 0 && f.sack_mask == 0 {
+                    f.sack_base = i;
+                    f.sack_mask = mask;
+                    return Ok(());
+                }
+                if mask == 0 && f.ack_loss == 0 {
                     f.ack_loss += 1;
                     return Ok(());
                 }
