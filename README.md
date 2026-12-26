@@ -112,3 +112,10 @@ The named mapping is for cooperating peers of the same ABI version. Treat a
 peer crash as session failure. A Linux creator killed before cleanup may leave
 a named object in /dev/shm. Use unique names for subsequent sessions.
 The SRD1 software protocol cannot communicate with a hardware RoCE device.
+
+After a send error, timeout or malformed reply, discard the session. The
+request may already have taken effect. Local validation failures and valid
+remote status errors keep the sequence synchronized. The optional
+conformance/stdio_peer.py fixture pairs with cross-stdio.ps1 in the Windows
+verification bundle to test SRD1 over a framed SSH stream between loopback
+datagrams. It cannot measure direct LAN datagram performance.

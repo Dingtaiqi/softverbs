@@ -102,6 +102,7 @@ fn transmit(socket: &mut impl Datagram, packet: &[u8]) -> io::Result<()> {
 pub struct Client<D> {
     socket: D,
     psn: u32,
+    failed: bool,
     key: u32,
     packet: Vec<u8>,
 }
@@ -111,6 +112,7 @@ impl<D: Datagram> Client<D> {
         let mut c = Self {
             socket,
             psn: 0,
+            failed: false,
             key: 0,
             packet: vec![0; MAX_PACKET + 1],
         };
@@ -155,6 +157,12 @@ impl<D: Datagram> Client<D> {
         bytes: &mut [u8],
         imm: u32,
     ) -> io::Result<Frame> {
+        if self.failed {
+            return Err(Error::new(
+                ErrorKind::BrokenPipe,
+                "unconfirmed request; start a new session",
+            ));
+        }
         if bytes.len() > MAX_PAYLOAD {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -170,6 +178,9 @@ impl<D: Datagram> Client<D> {
         };
         let payload = if op == Op::Read { &[][..] } else { &bytes[..] };
         let packet = req.encode(payload, &mut self.packet)?;
+        // The peer may have consumed this PSN even when the acknowledgement is
+        // lost. Never reuse it after an ambiguous transport or decoding error.
+        self.failed = true;
         transmit(&mut self.socket, packet)?;
         let n = self.socket.recv(&mut self.packet)?;
         let (ack, data) = Frame::decode(&self.packet[..n], CLIENT, self.psn)?;
@@ -185,6 +196,7 @@ impl<D: Datagram> Client<D> {
             bytes.copy_from_slice(data)
         }
         self.psn = self.psn.wrapping_add(1);
+        self.failed = false;
         Ok(ack)
     }
 }
@@ -277,5 +289,50 @@ pub fn serve(mut socket: impl Datagram, access: Access) -> io::Result<Report> {
             return Ok(report);
         }
         psn = psn.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+
+    struct DropAck(usize);
+    impl Datagram for DropAck {
+        fn send(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 += 1;
+            Ok(data.len())
+        }
+        fn recv(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            if self.0 > 1 {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let hello = Frame {
+                op: Op::Hello,
+                qp: CLIENT,
+                status: Status::Success,
+                psn: 0,
+                key: 9,
+                offset: 0,
+                len: 0,
+                imm: 0,
+            };
+            Ok(hello.encode(&[], data)?.len())
+        }
+    }
+
+    #[test]
+    fn never_reuse_an_unconfirmed_psn() {
+        let mut c = Client::start(DropAck(0)).unwrap();
+        let mut data = vec![42; MAX_PAYLOAD + 1];
+        let mut issue = |payload: &mut [u8]| {
+            c.request(Opcode::RdmaWrite, 9, 0, payload, 0)
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(issue(&mut data), ErrorKind::InvalidInput);
+        assert_eq!(issue(&mut data[..1]), ErrorKind::TimedOut);
+        assert_eq!(issue(&mut data[..1]), ErrorKind::BrokenPipe);
+        assert_eq!(c.socket.0, 2); // HELLO plus exactly one WRITE
+        assert_eq!(c.finish().unwrap_err().kind(), ErrorKind::BrokenPipe);
     }
 }
