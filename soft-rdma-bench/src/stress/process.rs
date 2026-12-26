@@ -293,9 +293,6 @@ impl Peer {
         Ok((self, client))
     }
     pub fn verify(mut self, stats: &v2::Stats, verbose: bool) -> io::Result<()> {
-        if let Some(f) = self.faults.take() {
-            f.lock().unwrap().validate()?;
-        }
         let start = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait()? {
@@ -307,6 +304,12 @@ impl Peer {
             )?;
             thread::sleep(Duration::from_millis(2));
         };
+        // The peer writes its own fault counters to our inherited stderr.
+        // Wait for exit before formatting ours, so each line stays intact
+        // even when the runtime writes individual fields separately.
+        if let Some(f) = self.faults.take() {
+            f.lock().unwrap().validate()?;
+        }
         check(status.success(), "peer returned failure")?;
         let mut report = String::new();
         self.child

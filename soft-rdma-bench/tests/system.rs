@@ -1,5 +1,9 @@
 use std::process::Command;
 fn run(args: &[&str]) -> String {
+    run_with_log(args).0
+}
+
+fn run_with_log(args: &[&str]) -> (String, String) {
     let cargo = std::path::PathBuf::from(env!("CARGO_BIN_EXE_soft-rdma-bench"));
     let local = std::env::current_exe()
         .unwrap()
@@ -13,7 +17,10 @@ fn run(args: &[&str]) -> String {
         "args={args:?} err={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).unwrap()
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
 }
 #[test]
 fn verify_two_process_and_network() {
@@ -77,6 +84,37 @@ fn srd2_mixed_csv_is_per_operation_and_reports_tail_latency() {
 
 #[test]
 fn srd2_faults_and_process_exit() {
-    let csv = run(&["regress", "udp"]);
+    let (csv, log) = run_with_log(&["regress", "udp"]);
+    let faults: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("faults "))
+        .collect();
+    assert_eq!(faults.len(), 2, "{log}");
+    for (line, role) in faults.iter().zip(["peer_pid=", "parent_pid="]) {
+        let pid = log
+            .lines()
+            .find_map(|l| l.strip_prefix(role))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(
+            line.starts_with(&format!("faults pid={pid} data_dropped=3 ")),
+            "{log}"
+        );
+        assert!(
+            line.contains("cumulative_ack_dropped=1 sack_dropped=1 "),
+            "{log}"
+        );
+        let mask = line
+            .split("sack_mask=0x")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_ne!(u16::from_str_radix(mask, 16).unwrap(), 0);
+        assert!(line.ends_with("crc_corrupted=1 control_loss=1"), "{log}");
+    }
     assert!(csv.contains("udp,fault,1,1048589,mixed,8,"));
 }
