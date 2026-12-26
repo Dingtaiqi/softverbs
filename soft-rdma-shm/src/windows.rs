@@ -1,10 +1,5 @@
 use super::Layout;
-use std::{
-    io,
-    ptr::null,
-    sync::atomic::AtomicU32,
-    time::Duration,
-};
+use std::{io, ptr::null, sync::atomic::AtomicU32, time::Duration};
 use windows_sys::Win32::{
     Foundation::*,
     System::{Memory::*, Threading::*},

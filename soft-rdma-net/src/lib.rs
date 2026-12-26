@@ -59,6 +59,13 @@ impl Socket {
             Self::Rio(s) => s.connect(peer),
         }
     }
+    pub fn server_timeout(&self) -> io::Result<()> {
+        match self {
+            Self::Udp(s) => s.set_read_timeout(Some(Duration::from_secs(30))),
+            #[cfg(windows)]
+            Self::Rio(_) => Ok(()),
+        }
+    }
     pub fn pair(backend: &str) -> io::Result<(Self, Self)> {
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         let mut a = Self::bind(backend, local)?;
