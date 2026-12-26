@@ -7,12 +7,32 @@ use std::{
     net::{SocketAddr, SocketAddrV4, UdpSocket},
     os::windows::io::{AsRawSocket, FromRawSocket},
     ptr::{null, null_mut},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Networking::WinSock::*;
 
 const INVALID_ID: RIO_BUFFERID = u32::MAX as isize;
 const TIMEOUT: Duration = Duration::from_secs(3);
+
+// Keep at least a burst of selective-ACK fragments posted at all times.
+const RX_DEPTH: usize = 64;
+const RX_FULL: u64 = u64::MAX;
+const _: () = assert!(RX_DEPTH == u64::BITS as usize && RX_DEPTH * MAX_PACKET <= u32::MAX as usize);
+static REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+static QUEUES: AtomicUsize = AtomicUsize::new(0);
+static QUARANTINED: AtomicUsize = AtomicUsize::new(0);
+
+/// Process counters for active buffer registrations, CQs, and allocations
+/// quarantined for safety after a missing or corrupt cancellation completion.
+/// Read at quiescent points; snapshots across concurrent drops are approximate.
+pub fn resources() -> (usize, usize, usize) {
+    (
+        REGISTRATIONS.load(Relaxed),
+        QUEUES.load(Relaxed),
+        QUARANTINED.load(Relaxed),
+    )
+}
 
 pub struct Rio {
     socket: Option<UdpSocket>,
@@ -26,7 +46,7 @@ struct Channel {
     cq: RIO_CQ,
     id: RIO_BUFFERID,
     storage: Vec<u8>,
-    pending: bool,
+    pending: u64,
 }
 
 fn wsa_error(stage: &'static str) -> Error {
@@ -108,8 +128,8 @@ impl Rio {
                 tx: Channel::empty(),
                 rx: Channel::empty(),
             };
-            this.tx.init(&api)?;
-            this.rx.init(&api)?;
+            this.tx.init(&api, 1)?;
+            this.rx.init(&api, RX_DEPTH)?;
             Ok(this)
         }
     }
@@ -127,12 +147,12 @@ impl Rio {
         }
         let sock = self.socket.as_ref().unwrap();
         sock.connect(peer)?;
-        // Exactly one outstanding operation per direction. CQ capacity exceeds
-        // the sum of send and receive limits, and each request uses one SGE.
+        // One synchronous send, one independently posted receive per slot.
+        // Each direction owns its CQ and a fixed, disjoint registration.
         self.rq = unsafe {
             self.api.RIOCreateRequestQueue.unwrap()(
                 sock.as_raw_socket() as SOCKET,
-                1,
+                RX_DEPTH as u32,
                 1,
                 1,
                 1,
@@ -145,82 +165,132 @@ impl Rio {
             return Err(wsa_error("RIOCreateRequestQueue"));
         }
         // RIO UDP may drop packets that arrive without a posted receive.
-        self.rx.post(&self.api, self.rq, MAX_PACKET, false)
+        for slot in 0..RX_DEPTH {
+            self.rx.post(&self.api, self.rq, slot, MAX_PACKET, false)?;
+        }
+        Ok(())
     }
 
     fn ready(&self) -> io::Result<()> {
         if self.rq == 0 {
             return Err(ErrorKind::NotConnected.into());
         }
-        if self.tx.pending || !self.rx.pending {
+        if self.tx.pending != 0 || self.rx.pending != RX_FULL {
             return Err(Error::new(
                 ErrorKind::BrokenPipe,
-                "RIO endpoint timed out; reopen it",
+                "incomplete RIO queue; reopen endpoint",
             ));
         }
         Ok(())
     }
+
+    /// Wait at most this long for a datagram. A timeout leaves every receive
+    /// posted, allowing retransmission and heartbeat timers to advance safely.
+    /// Duration::ZERO performs exactly one poll.
+    pub fn recv_timeout(&mut self, out: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.ready()?;
+        let (slot, result) = self.rx.wait(&self.api, timeout)?;
+        let n = result.BytesTransferred as usize;
+        let received = if result.Status != 0 {
+            Err(Error::from_raw_os_error(result.Status))
+        } else if n > out.len() || n > MAX_PACKET {
+            Err(ErrorKind::InvalidData.into())
+        } else {
+            // SAFETY: the dequeue retires this slot alone. Only copy from
+            // the completed range; do not borrow the full pending allocation.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.rx.storage.as_ptr().add(slot * MAX_PACKET),
+                    out.as_mut_ptr(),
+                    n,
+                );
+            }
+            Ok(n)
+        };
+        self.rx.post(&self.api, self.rq, slot, MAX_PACKET, false)?;
+        received
+    }
 }
+
 impl Channel {
     fn empty() -> Self {
         Self {
             cq: 0,
             id: INVALID_ID,
-            storage: vec![0; MAX_PACKET],
-            pending: false,
+            storage: Vec::new(),
+            pending: 0,
         }
     }
-    fn init(&mut self, api: &RIO_EXTENSION_FUNCTION_TABLE) -> io::Result<()> {
-        // Fixed-size heap storage is never resized during the registration.
-        self.cq = unsafe { api.RIOCreateCompletionQueue.unwrap()(4, null()) };
+
+    fn init(&mut self, api: &RIO_EXTENSION_FUNCTION_TABLE, depth: usize) -> io::Result<()> {
+        self.storage = vec![0; MAX_PACKET * depth];
+        self.cq = unsafe { api.RIOCreateCompletionQueue.unwrap()(depth as u32 + 2, null()) };
         if self.cq == 0 {
             return Err(wsa_error("RIOCreateCompletionQueue"));
         }
-        self.id =
-            unsafe { api.RIORegisterBuffer.unwrap()(self.storage.as_mut_ptr(), MAX_PACKET as u32) };
+        QUEUES.fetch_add(1, Relaxed);
+        // Fixed-size storage is never resized or freed while registered.
+        self.id = unsafe {
+            api.RIORegisterBuffer.unwrap()(self.storage.as_mut_ptr(), self.storage.len() as u32)
+        };
         if self.id == INVALID_ID {
             return Err(wsa_error("RIORegisterBuffer"));
         }
+        REGISTRATIONS.fetch_add(1, Relaxed);
         Ok(())
     }
+
     fn post(
         &mut self,
         api: &RIO_EXTENSION_FUNCTION_TABLE,
         rq: RIO_RQ,
+        slot: usize,
         len: usize,
         send: bool,
     ) -> io::Result<()> {
+        if slot >= self.storage.len() / MAX_PACKET
+            || len > MAX_PACKET
+            || self.pending & (1 << slot) != 0
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let buf = RIO_BUF {
             BufferId: self.id,
-            Offset: 0,
+            Offset: (slot * MAX_PACKET) as u32,
             Length: len as u32,
         };
         let op = if send { api.RIOSend } else { api.RIOReceive };
-        // SAFETY: caller has checked ready(), the slice is within storage and
-        // remains inaccessible until the single request has been dequeued.
-        if unsafe { op.unwrap()(rq, &buf, 1, 0, null()) } == 0 {
+        // The opaque, non-null cookie is never dereferenced. Winsock returns
+        // it verbatim even if completions arrive out of posting order.
+        let cookie = std::ptr::without_provenance(slot + 1);
+        if unsafe { op.unwrap()(rq, &buf, 1, 0, cookie) } == 0 {
             return Err(wsa_error(if send { "RIOSend" } else { "RIOReceive" }));
         }
-        self.pending = true;
+        self.pending |= 1 << slot;
         Ok(())
     }
-    fn wait(&mut self, api: &RIO_EXTENSION_FUNCTION_TABLE, timeout: Duration) -> io::Result<usize> {
+
+    fn wait(
+        &mut self,
+        api: &RIO_EXTENSION_FUNCTION_TABLE,
+        timeout: Duration,
+    ) -> io::Result<(usize, RIORESULT)> {
         let start = Instant::now();
         let mut result = RIORESULT::default();
         let mut spins = 0u32;
         loop {
             match unsafe { api.RIODequeueCompletion.unwrap()(self.cq, &mut result, 1) } {
                 1 => {
-                    self.pending = false;
-                    return if result.Status == 0 {
-                        Ok(result.BytesTransferred as usize)
-                    } else {
-                        Err(Error::from_raw_os_error(result.Status))
-                    };
+                    let slot = result.RequestContext.wrapping_sub(1);
+                    if slot >= RX_DEPTH as u64 || self.pending & (1 << slot) == 0 {
+                        return Err(Error::other("unexpected RIO completion cookie"));
+                    }
+                    self.pending &= !(1 << slot);
+                    return Ok((slot as usize, result));
                 }
                 0 => {
                     spins = spins.wrapping_add(1);
-                    if spins & 127 == 0 {
+                    if timeout.is_zero() || spins & 127 == 0 {
                         if start.elapsed() >= timeout {
                             return Err(ErrorKind::TimedOut.into());
                         }
@@ -233,6 +303,30 @@ impl Channel {
             }
         }
     }
+
+    fn close(&mut self, api: &RIO_EXTENSION_FUNCTION_TABLE) {
+        let start = Instant::now();
+        while self.pending != 0 {
+            let remaining = Duration::from_millis(500).saturating_sub(start.elapsed());
+            if self.wait(api, remaining).is_err() {
+                // A corrupt CQ gives no proof of cancellation. Never free live
+                // I/O memory. Expose this as an explicit resource-test failure.
+                QUARANTINED.fetch_add(1, Relaxed);
+                std::mem::forget(std::mem::take(&mut self.storage));
+                return;
+            }
+        }
+        unsafe {
+            if self.id != INVALID_ID {
+                api.RIODeregisterBuffer.unwrap()(self.id);
+                REGISTRATIONS.fetch_sub(1, Relaxed);
+            }
+            if self.cq != 0 {
+                api.RIOCloseCompletionQueue.unwrap()(self.cq);
+                QUEUES.fetch_sub(1, Relaxed);
+            }
+        }
+    }
 }
 
 impl Datagram for Rio {
@@ -242,23 +336,20 @@ impl Datagram for Rio {
             return Err(ErrorKind::InvalidInput.into());
         }
         self.tx.storage[..packet.len()].copy_from_slice(packet);
-        self.tx.post(&self.api, self.rq, packet.len(), true)?;
-        let n = self.tx.wait(&self.api, TIMEOUT)?;
+        self.tx.post(&self.api, self.rq, 0, packet.len(), true)?;
+        let (_, result) = self.tx.wait(&self.api, TIMEOUT)?;
+        if result.Status != 0 {
+            return Err(Error::from_raw_os_error(result.Status));
+        }
+        let n = result.BytesTransferred as usize;
         if n != packet.len() {
             return Err(ErrorKind::WriteZero.into());
         }
         Ok(n)
     }
+
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.ready()?;
-        let n = self.rx.wait(&self.api, TIMEOUT)?;
-        if n > buffer.len() || n > MAX_PACKET {
-            self.rx.post(&self.api, self.rq, MAX_PACKET, false)?;
-            return Err(ErrorKind::InvalidData.into());
-        }
-        buffer[..n].copy_from_slice(&self.rx.storage[..n]);
-        self.rx.post(&self.api, self.rq, MAX_PACKET, false)?;
-        Ok(n)
+        self.recv_timeout(buffer, TIMEOUT)
     }
 }
 
@@ -268,27 +359,6 @@ impl Drop for Rio {
         drop(self.socket.take());
         self.tx.close(&self.api);
         self.rx.close(&self.api);
-    }
-}
-impl Channel {
-    fn close(&mut self, api: &RIO_EXTENSION_FUNCTION_TABLE) {
-        if self.pending {
-            let _ = self.wait(api, Duration::from_millis(500));
-            if self.pending {
-                // A corrupt CQ gives no proof of cancellation. Quarantine this
-                // allocation until process exit instead of freeing live I/O.
-                std::mem::forget(std::mem::take(&mut self.storage));
-                return;
-            }
-        }
-        unsafe {
-            if self.id != INVALID_ID {
-                api.RIODeregisterBuffer.unwrap()(self.id);
-            }
-            if self.cq != 0 {
-                api.RIOCloseCompletionQueue.unwrap()(self.cq);
-            }
-        }
     }
 }
 
@@ -317,6 +387,47 @@ mod tests {
             assert_eq!(a.recv(&mut dst)?, size);
             assert_eq!(dst, payload);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_keeps_receives_posted_across_bursts_and_short_buffers() -> io::Result<()> {
+        let local = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0);
+        let mut a = Rio::bind(local)?;
+        let mut b = Rio::bind(local)?;
+        a.connect(b.local_addr()?)?;
+        b.connect(a.local_addr()?)?;
+        let mut dst = [0; 1024];
+        for timeout in [Duration::ZERO, Duration::from_millis(3)] {
+            assert_eq!(
+                b.recv_timeout(&mut dst, timeout).unwrap_err().kind(),
+                ErrorKind::TimedOut
+            );
+        }
+        a.send(b"abcdefgh")?;
+        assert_eq!(
+            b.recv(&mut dst[..2]).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        for batch in 0..8 {
+            let mut seen = [false; RX_DEPTH];
+            for i in 0..RX_DEPTH {
+                let mut data = [batch; 1024];
+                data[0] = i as u8;
+                a.send(&data)?;
+            }
+            for _ in 0..RX_DEPTH {
+                assert_eq!(b.recv(&mut dst)?, dst.len());
+                let slot = dst[0] as usize;
+                assert!(!seen[slot]);
+                seen[slot] = true;
+                assert!(dst[1..].iter().all(|byte| *byte == batch));
+            }
+            assert_eq!(b.rx.pending, RX_FULL);
+        }
+        drop(a);
+        drop(b);
+        assert_eq!(resources().2, 0, "lost RIO completion on close");
         Ok(())
     }
 }
