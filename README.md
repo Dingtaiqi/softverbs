@@ -1,10 +1,22 @@
 # soft-rdma-rs
 
-A Rust workspace for experimenting with user-space RDMA semantics on Linux and
-Windows x86_64. Two processes can share registered storage without a payload
-copy for whole-MR operations. Two hosts can exchange one-sided read/write
-requests and two-sided sends over connected IPv4 sockets. See
-[ARCHITECTURE.md](ARCHITECTURE.md) for ownership and ordering.
+User-space RDMA semantics on Linux and Windows x86_64. The recommended
+[SRD2 API and acceptance guide](SRD2.md) covers multiple registered regions,
+concurrent QPs, scatter/gather, 4 MiB operations, selective retransmission,
+heartbeat failure detection and the native two-process soak.
+
+```sh
+soft-rdma-bench soak shm 100000 256 4
+soft-rdma-bench soak udp 100000 256 4
+soft-rdma-bench soak rio 100000 256 4
+soft-rdma-bench soak tcp 100000 256 4
+soft-rdma-bench regress udp
+```
+
+Replace UDP with the desired backend for regressions. RIO requires Windows.
+Each command emits CSV on stdout and resource and fault evidence on stderr.
+Check for exit status zero before accepting a run. See
+[ARCHITECTURE.md](ARCHITECTURE.md) for the legacy interfaces and transport map.
 
 ## Build and test
 
@@ -29,12 +41,11 @@ with `../serial` to take the global build lock. A local vendor config can be
 supplied with `cargo --config target/vendor-config.toml ...`. That directory
 is intentionally outside Git and will be removed by cargo clean.
 
-## Loopback
+## Legacy loopback microbenchmarks
 
 Use the release executable for measurements. On Windows run the matching
-`soft-rdma-bench.exe`. The exported Windows test bundle includes a
-`verify.ps1` script to check SHA-256, run the compiled test executables, and
-regenerate the benchmark log and CSV. The executable also supports direct use.
+`soft-rdma-bench.exe`. The original `verify` and `run` commands retain their SRD1 and alias-mapping
+contracts for comparison. Use `soak` and `regress` for SRD2.
 
 ```sh
 soft-rdma-bench verify
@@ -59,7 +70,7 @@ soft-rdma-bench run tcp write_bw 4096 16384
   `shm-copy` needs one additional MR byte and therefore accepts at most 16383.
   The endpoint checks final payload contents outside the timed interval.
 
-## Two hosts
+## Legacy SRD1 two-host CLI
 
 Use two known IPv4 addresses and one UDP port per endpoint on a trusted LAN.
 For example, start a responder on host B and then a requester on host A with
@@ -74,12 +85,12 @@ soft-rdma-bench client rio 192.0.2.1:48101 192.0.2.2:48102 write_lat 64 1000
 
 Wait for READY before starting the client. Each server accepts one session
 and exits after CLOSE. UDP server timeout is 30 seconds. The portable client
-and RIO operations use 3 seconds. The RIO peer preposts a receive before
+and RIO operations use 3 seconds. The RIO peer preposts 64 receives before
 issuing any traffic. For a standard 1500-byte MTU, keep payloads below
 1433 bytes to avoid IPv4 fragmentation. Larger transfers can time out if a
-fragment is lost. The protocol has no retries or congestion control.
+fragment is lost. SRD1 has no retries or congestion control.
 
-## How to read results
+## Reading legacy measurements
 
 The warmup is min(200, iterations). P50, P95 and P99 use nearest ranks in
 microseconds. The Windows clock can quantize a single SHM operation to zero.
@@ -104,7 +115,7 @@ scheduling latency. All four benchmark modes are depth one. `write_bw`
 reports sustained acknowledged writes at the chosen message size. The
 cross-process SHM path is tested for correctness separately.
 
-## Scope
+## Legacy SRD1 and alias-mapping scope
 
 One QP, one registered payload per side, a single SGE and 64-entry SHM rings.
 Keys are process-local validation identifiers. They carry no authentication.

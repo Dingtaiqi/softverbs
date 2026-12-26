@@ -13,7 +13,17 @@ Rust. Neither hardware verbs nor a kernel driver are required.
        soft-rdma-core       PD / MR / QP / CQ / WR / WC
 ```
 
-## Contract
+## Reliable sessions
+
+[SRD2](SRD2.md) is the shared implementation behind the soak and regression
+commands. The `soft-rdma-core` crate owns `Registry`, `Verbs` and the `Transport`
+trait. The `soft-rdma-net::v2` module owns the protocol and worker, with a
+connected UDP or RIO socket, a framed TCP stream or a `soft-rdma-shm::Channel`
+as its endpoint. The two SHM layouts use separate names and sizes. The
+reliable channel copies frames between processes. The original alias layout
+below remains available for whole-region zero-copy experiments.
+
+## Legacy verbs contract
 
 A Device allocates protection domains. A PD registers an MR with distinct local
 and remote keys and local-write, remote-read and remote-write access bits. A QP
@@ -29,7 +39,7 @@ consume one posted receive and deliver one peer CQE. Plain READ and WRITE are
 one-sided. A full CQ must be drained before more work is submitted. This MVP
 uses synchronous ordered requests, one SGE, one MR and one QP per endpoint.
 
-## Shared memory
+## Legacy shared memory
 
 A unique name identifies one fixed-size mapping. The creator establishes a
 versioned layout before a single peer attaches. Linux uses shm_open, mmap and
@@ -47,7 +57,7 @@ and completion notifications use bounded SPSC queues with monotonic sequence
 numbers, release publication and acquire consumption. Handles remain alive for the
 entire endpoint lifetime. Discard the mapping after a peer crash.
 
-## Wire transport
+## SRD1 wire transport
 
 An IPv4 connected datagram pairs a requester with a responder. Windows can use
 the RIO backend explicitly, while UDP works on both platforms. A fixed 40-byte
@@ -58,7 +68,7 @@ dispatch. Each request waits for its own response. Timeouts fail the run.
 No hardware RoCE interoperability, IP fragmentation handling above UDP, packet
 recovery, encryption or authentication is promised. Use an isolated trusted LAN.
 
-## Acceptance plan
+## Legacy regression coverage
 
 * Unit tests for state transitions, PD isolation, access flags, integer overflow,
   bounded CQ/rings, framing corruption and sequence validation.
@@ -98,8 +108,8 @@ Permission and bounds failures produce status replies while preserving the MR.
 ## Windows buffer ownership
 
 RIO owns separate RX and TX buffers and completion queues. A buffer is stable
-from registration through completion. The receive is posted before the first
-send and rearmed after each receive. On teardown the socket closes first,
+from registration through completion. The 64 receive slots are posted before
+the first send. A timeout leaves them posted and each consumed slot is rearmed. On teardown the socket closes first,
 then outstanding CQEs are drained before deregistration. If cancellation
 cannot be confirmed, the affected allocation is retained until process exit
 to avoid invalidating a live kernel I/O buffer.
