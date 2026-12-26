@@ -1,0 +1,352 @@
+use super::{protocol::*, *};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type Answer = SyncSender<Vec<u8>>;
+struct Job {
+    qp: u32,
+    bytes: Vec<u8>,
+    answer: Answer,
+}
+
+struct Pending {
+    sent: Instant,
+    answer: Option<Answer>,
+    opcode: u8,
+    remove: u32,
+}
+
+fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<Stats> {
+    let mut lanes = HashMap::from([(0, Lane::default()), (HEART, Lane::default())]);
+    let mut pending: HashMap<u32, Pending> = HashMap::new();
+    let mut stats = Stats::default();
+    let mut buf = [0; wire::PACKET + 1];
+    let mut last = Instant::now();
+    loop {
+        let mut job = if pending.is_empty() {
+            match jobs.recv_timeout(BEAT) {
+                Ok(job) => Some(job),
+                Err(RecvTimeoutError::Disconnected) => return Err(ErrorKind::BrokenPipe.into()),
+                Err(RecvTimeoutError::Timeout) => {
+                    pending.insert(
+                        HEART,
+                        Pending {
+                            sent: Instant::now(),
+                            answer: None,
+                            opcode: PING,
+                            remove: 0,
+                        },
+                    );
+                    lanes.get_mut(&HEART).unwrap().start(
+                        epoch,
+                        HEART,
+                        false,
+                        vec![PING],
+                        &mut io,
+                        &mut stats,
+                    )?;
+                    stats.heartbeats += 1;
+                    None
+                }
+            }
+        } else if pending.contains_key(&HEART) {
+            None
+        } else {
+            jobs.try_recv().ok()
+        };
+        while let Some(j) = job {
+            if pending.contains_key(&j.qp) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let opcode = j.bytes[0];
+            let remove = if opcode == CLOSE {
+                word(&j.bytes, 1)
+            } else {
+                0
+            };
+            let lane = lanes.get_mut(&j.qp).ok_or(ErrorKind::InvalidData)?;
+            lane.start(epoch, j.qp, false, j.bytes, &mut io, &mut stats)?;
+            pending.insert(
+                j.qp,
+                Pending {
+                    sent: Instant::now(),
+                    answer: Some(j.answer),
+                    opcode,
+                    remove,
+                },
+            );
+            stats.peak_pending = stats.peak_pending.max(pending.len());
+            job = jobs.try_recv().ok();
+        }
+        if last.elapsed() >= IDLE || pending.values().any(|j| j.sent.elapsed() >= OP_TIMEOUT) {
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "SRD2 peer stopped responding",
+            ));
+        }
+        let wait = tick(&mut lanes, &mut io, &mut stats)?;
+        let Some((f, body)) = read_frame(&mut io, &mut buf, wait)? else {
+            continue;
+        };
+        if !f.reply || f.epoch != epoch {
+            continue;
+        }
+        let Some(lane) = lanes.get_mut(&f.qp) else {
+            continue;
+        };
+        let message = lane.accept(f, body, &mut io, &mut stats)?;
+        last = Instant::now();
+        let Some(bytes) = message else {
+            continue;
+        };
+        let j = pending.remove(&f.qp).ok_or(ErrorKind::InvalidData)?;
+        if bytes[0] == 0 {
+            match j.opcode {
+                OPEN if bytes.len() == 5 => {
+                    lanes.insert(word(&bytes, 1), Lane::default());
+                }
+                CLOSE => {
+                    lanes.remove(&j.remove);
+                }
+                1 | 3..=5 => stats.operations += 1,
+                POLL => stats.receives += 1,
+                _ => {}
+            }
+        }
+        if let Some(answer) = j.answer {
+            let _ = answer.send(bytes);
+        }
+        if j.opcode == FIN {
+            return Ok(stats);
+        }
+    }
+}
+
+struct Shared {
+    tx: Option<SyncSender<Job>>,
+    control: Mutex<()>,
+    worker: Mutex<Option<JoinHandle<io::Result<Stats>>>>,
+    dead: Arc<AtomicBool>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(t) = self.worker.get_mut().unwrap().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Client(Arc<Shared>);
+
+impl Client {
+    pub fn connect(io: impl Transport + 'static) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let epoch = (stamp
+            ^ (u64::from(std::process::id()) << 32)
+            ^ NEXT.fetch_add(1, Ordering::Relaxed).rotate_left(17))
+        .max(1);
+        let (tx, rx) = mpsc::sync_channel(32);
+        let dead = Arc::new(AtomicBool::new(false));
+        let failed = dead.clone();
+        let worker = thread::Builder::new().name("srd2".into()).spawn(move || {
+            let result = run(io, rx, epoch);
+            failed.store(true, Ordering::Release);
+            result
+        })?;
+        let c = Self(Arc::new(Shared {
+            tx: Some(tx),
+            dead,
+            control: Mutex::new(()),
+            worker: Mutex::new(Some(worker)),
+        }));
+        c.call(0, vec![HELLO])?;
+        Ok(c)
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0.dead.load(Ordering::Acquire)
+    }
+    fn call(&self, qp: u32, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let _guard = (qp == 0).then(|| self.0.control.lock().unwrap());
+        if self.is_closed() {
+            return Err(Error::from(ErrorKind::BrokenPipe).into());
+        }
+        let (answer, rx) = mpsc::sync_channel(1);
+        self.0
+            .tx
+            .as_ref()
+            .unwrap()
+            .send(Job { qp, bytes, answer })
+            .map_err(|_| Error::from(ErrorKind::BrokenPipe))?;
+        let result = rx.recv_timeout(OP_TIMEOUT + IDLE).map_err(|e| {
+            Error::from(match e {
+                RecvTimeoutError::Timeout => ErrorKind::TimedOut,
+                RecvTimeoutError::Disconnected => ErrorKind::BrokenPipe,
+            })
+        })?;
+        response(&result)?;
+        Ok(result)
+    }
+    pub fn register(&self, len: u32, access: Access) -> Result<RemoteRegion> {
+        let mut p = vec![REGISTER];
+        p.extend_from_slice(&len.to_be_bytes());
+        p.extend_from_slice(&access.bits().to_be_bytes());
+        let r = self.call(0, p)?;
+        if r.len() != 5 {
+            return Err(Error::from(ErrorKind::InvalidData).into());
+        }
+        Ok(RemoteRegion {
+            rkey: word(&r, 1),
+            len,
+            access,
+        })
+    }
+    pub fn deregister(&self, key: u32) -> Result<()> {
+        let mut p = vec![REMOVE];
+        p.extend_from_slice(&key.to_be_bytes());
+        self.call(0, p)?;
+        Ok(())
+    }
+    pub fn open(&self) -> Result<Queue> {
+        let r = self.call(0, vec![OPEN])?;
+        if r.len() != 5 {
+            return Err(Error::from(ErrorKind::InvalidData).into());
+        }
+        Ok(Queue {
+            client: self.clone(),
+            id: word(&r, 1),
+            closed: false,
+        })
+    }
+    /// After joining all submitters, close the entire session and join its worker.
+    pub fn finish(self) -> io::Result<Stats> {
+        self.call(0, vec![FIN])?;
+        self.0
+            .worker
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(ErrorKind::BrokenPipe)?
+            .join()
+            .map_err(|_| Error::other("SRD2 worker panicked"))?
+    }
+}
+
+/// A queue is deliberately not Clone. Mutating operations serialize a single
+/// QP, but different queues run concurrently on the same transport.
+pub struct Queue {
+    client: Client,
+    id: u32,
+    closed: bool,
+}
+
+impl Queue {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    pub fn close(&mut self) -> Result<()> {
+        let mut p = vec![CLOSE];
+        p.extend_from_slice(&self.id.to_be_bytes());
+        self.client.call(0, p)?;
+        self.closed = true;
+        Ok(())
+    }
+    fn call(&self, p: Vec<u8>) -> Result<Vec<u8>> {
+        if self.closed {
+            return Err(Status::InvalidState.into());
+        }
+        self.client.call(self.id, p)
+    }
+    pub fn post_receive(&mut self, id: u64, sg: &[RemoteSge]) -> Result<()> {
+        if !(1..=MAX_SGE).contains(&sg.len()) {
+            return Err(Status::LocalLengthErr.into());
+        }
+        let mut p = vec![POST];
+        p.extend_from_slice(&id.to_be_bytes());
+        for s in sg {
+            p.extend_from_slice(&s.rkey.to_be_bytes());
+            p.extend_from_slice(&s.offset.to_be_bytes());
+            p.extend_from_slice(&s.len.to_be_bytes());
+        }
+        self.call(p)?;
+        Ok(())
+    }
+    pub fn poll_receive(&mut self) -> Result<WorkCompletion> {
+        let r = self.call(vec![POLL])?;
+        if !matches!(r.len(), 13 | 17) {
+            return Err(Error::from(ErrorKind::InvalidData).into());
+        }
+        Ok(WorkCompletion {
+            id: long(&r, 1),
+            opcode: Opcode::Recv,
+            status: Status::Success,
+            bytes: word(&r, 9),
+            immediate: (r.len() == 17).then(|| word(&r, 13)),
+        })
+    }
+    /// The SGE list replaces the single lkey/local_offset fields. Its total
+    /// must match wr.len. A transport error invalidates the entire session.
+    pub fn submit(
+        &mut self,
+        memory: &mut Registry,
+        wr: WorkRequest,
+        sg: &[Sge],
+    ) -> io::Result<WorkCompletion> {
+        let outcome = (|| -> Result<()> {
+            if wr.opcode == Opcode::Recv {
+                return Err(Status::BadOpcode.into());
+            }
+            let len = memory.validate(sg, wr.opcode)?;
+            if len != wr.len as usize {
+                return Err(Status::LocalLengthErr.into());
+            }
+            let mut p = vec![wr.opcode as u8];
+            p.extend_from_slice(&wr.rkey.to_be_bytes());
+            p.extend_from_slice(&wr.remote_offset.to_be_bytes());
+            p.extend_from_slice(&wr.len.to_be_bytes());
+            p.extend_from_slice(&wr.immediate.to_be_bytes());
+            if wr.opcode != Opcode::RdmaRead {
+                p.extend_from_slice(&memory.gather(sg)?);
+            }
+            let r = self.call(p)?;
+            if r.len()
+                != 1 + if wr.opcode == Opcode::RdmaRead {
+                    len
+                } else {
+                    0
+                }
+            {
+                return Err(Error::from(ErrorKind::InvalidData).into());
+            }
+            if wr.opcode == Opcode::RdmaRead {
+                memory.scatter(sg, &r[1..])?;
+            }
+            Ok(())
+        })();
+        let status = match outcome {
+            Ok(()) => Status::Success,
+            Err(Fault::Work(s)) => s,
+            Err(Fault::Transport(e)) => return Err(e),
+        };
+        Ok(WorkCompletion {
+            id: wr.id,
+            opcode: wr.opcode,
+            status,
+            bytes: if status == Status::Success { wr.len } else { 0 },
+            immediate: None,
+        })
+    }
+}

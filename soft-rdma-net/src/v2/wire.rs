@@ -1,0 +1,311 @@
+//! One ordered request stream and one ordered reply stream per QP. The PSN of
+//! fragment i is start + i. A SACK acknowledges all PSNs below start + i plus
+//! the set bits relative to i. A new message never reuses an earlier PSN.
+use super::*;
+use std::collections::VecDeque;
+
+const HEADER: usize = 40;
+const CHUNK: usize = 1200;
+const WINDOW: usize = 12;
+const RTO_MS: u64 = 8;
+const RETRIES: u8 = 8;
+pub(super) const PACKET: usize = HEADER + CHUNK;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Frame {
+    pub reply: bool,
+    pub ack: bool,
+    pub epoch: u64,
+    pub qp: u32,
+    pub start: u64,
+    pub len: usize,
+    pub i: usize,
+    pub mask: u16,
+}
+
+fn crc(p: &[u8]) -> u32 {
+    let mut c = crc32fast::Hasher::new();
+    c.update(&p[..36]);
+    c.update(&p[HEADER..]);
+    c.finalize()
+}
+
+impl Frame {
+    pub fn decode(p: &[u8]) -> Option<(Self, &[u8])> {
+        if !(HEADER..=PACKET).contains(&p.len())
+            || &p[..4] != b"SRD2"
+            || p[4] > 1
+            || p[5] > 1
+            || p[6..8] != [0, 0]
+        {
+            return None;
+        }
+        let word = |i: usize| u32::from_be_bytes(p[i..i + 4].try_into().unwrap());
+        if crc(p) != word(36) {
+            return None;
+        }
+        let f = Self {
+            reply: p[4] != 0,
+            ack: p[5] != 0,
+            epoch: u64::from_be_bytes(p[8..16].try_into().unwrap()),
+            qp: word(16),
+            start: u64::from_be_bytes(p[20..28].try_into().unwrap()),
+            len: word(28) as usize,
+            i: u16::from_be_bytes([p[32], p[33]]) as usize,
+            mask: u16::from_be_bytes([p[34], p[35]]),
+        };
+        let count = f.len.div_ceil(CHUNK);
+        if f.epoch == 0
+            || !(1..=MAX_TRANSFER + 64).contains(&f.len)
+            || f.start.checked_add(count as u64).is_none()
+        {
+            return None;
+        }
+        if f.ack {
+            if f.i > count || p.len() != HEADER || f.mask >> WINDOW != 0 || f.mask & 1 != 0 {
+                return None;
+            }
+        } else if f.mask != 0
+            || f.i >= count
+            || p.len() != HEADER + (f.len - f.i * CHUNK).min(CHUNK)
+        {
+            return None;
+        }
+        Some((f, &p[HEADER..]))
+    }
+    fn send(self, io: &mut dyn Transport, data: &[u8], stats: &mut Stats) -> io::Result<()> {
+        let mut bytes = [0u8; PACKET];
+        let p = &mut bytes[..HEADER + data.len()];
+        p[..4].copy_from_slice(b"SRD2");
+        p[4] = self.reply as u8;
+        p[5] = self.ack as u8;
+        p[8..16].copy_from_slice(&self.epoch.to_be_bytes());
+        p[16..20].copy_from_slice(&self.qp.to_be_bytes());
+        p[20..28].copy_from_slice(&self.start.to_be_bytes());
+        p[28..32].copy_from_slice(&(self.len as u32).to_be_bytes());
+        p[32..34].copy_from_slice(&(self.i as u16).to_be_bytes());
+        p[34..36].copy_from_slice(&self.mask.to_be_bytes());
+        p[HEADER..].copy_from_slice(data);
+        let check = crc(p);
+        p[36..40].copy_from_slice(&check.to_be_bytes());
+        io.transmit(p)?;
+        stats.sent += 1;
+        Ok(())
+    }
+}
+
+struct Slot {
+    deadline: Instant,
+    attempts: u8,
+    received: bool,
+}
+
+struct Flight {
+    header: Frame,
+    payload: Vec<u8>,
+    base: usize,
+    slots: VecDeque<Slot>,
+}
+
+impl Flight {
+    fn send_window(&mut self, io: &mut dyn Transport, stats: &mut Stats) -> io::Result<()> {
+        let now = Instant::now();
+        let limit = WINDOW.min(self.header.len.div_ceil(CHUNK) - self.base);
+        self.slots.resize_with(limit, || Slot {
+            deadline: now,
+            attempts: 0,
+            received: false,
+        });
+        stats.peak_window = stats.peak_window.max(limit);
+        for (j, slot) in self.slots.iter_mut().enumerate() {
+            if slot.received || slot.deadline > now {
+                continue;
+            }
+            if slot.attempts > RETRIES {
+                return Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "SRD2 retry budget exhausted",
+                ));
+            }
+            let i = self.base + j;
+            let start = i * CHUNK;
+            let data = &self.payload[start..(start + CHUNK).min(self.payload.len())];
+            let frame = Frame { i, ..self.header };
+            frame.send(io, data, stats)?;
+            if slot.attempts != 0 {
+                stats.retransmits += 1;
+            }
+            let rto = (RTO_MS << slot.attempts).min(512);
+            stats.max_rto_ms = stats.max_rto_ms.max(rto);
+            slot.deadline = Instant::now() + Duration::from_millis(rto);
+            slot.attempts += 1;
+        }
+        Ok(())
+    }
+    fn acknowledge(&mut self, f: Frame, stats: &mut Stats) {
+        if f.start != self.header.start
+            || f.len != self.header.len
+            || f.i > self.base + self.slots.len()
+        {
+            return;
+        }
+        for (j, slot) in self.slots.iter_mut().enumerate() {
+            let i = self.base + j;
+            if i < f.i {
+                slot.received = true;
+            } else if i - f.i < WINDOW && f.mask & (1 << (i - f.i)) != 0 && !slot.received {
+                slot.received = true;
+                stats.sack_hits += 1;
+            }
+        }
+        while self.slots.pop_front_if(|s| s.received).is_some() {
+            self.base += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Lane {
+    tx_psn: u64,
+    rx_psn: u64,
+    tx: Option<Flight>,
+    rx: Vec<u8>,
+    base: usize,
+    mask: u16,
+    partial_since: Option<Instant>,
+}
+
+impl Lane {
+    pub fn busy(&self) -> bool {
+        self.tx.is_some()
+    }
+    pub fn start(
+        &mut self,
+        epoch: u64,
+        qp: u32,
+        reply: bool,
+        payload: Vec<u8>,
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
+        let len = payload.len();
+        if !(1..=MAX_TRANSFER + 64).contains(&len) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let header = Frame {
+            reply,
+            ack: false,
+            epoch,
+            qp,
+            start: self.tx_psn,
+            len,
+            i: 0,
+            mask: 0,
+        };
+        self.tx_psn = self
+            .tx_psn
+            .checked_add(len.div_ceil(CHUNK) as u64)
+            .ok_or(ErrorKind::InvalidData)?;
+        let mut tx = Flight {
+            header,
+            payload,
+            base: 0,
+            slots: VecDeque::new(),
+        };
+        tx.send_window(io, stats)?;
+        self.tx = Some(tx);
+        Ok(())
+    }
+    pub fn tick(
+        &mut self,
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+        wait: &mut Duration,
+    ) -> io::Result<()> {
+        if self
+            .partial_since
+            .is_some_and(|t| t.elapsed() >= OP_TIMEOUT)
+        {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        if let Some(tx) = self.tx.as_mut() {
+            tx.send_window(io, stats)?;
+            let now = Instant::now();
+            for s in &tx.slots {
+                if !s.received {
+                    *wait = (*wait).min(s.deadline.saturating_duration_since(now));
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Return only complete, new messages. Receiving the next request/reply
+    /// also confirms delivery of our previous reply/request on this QP.
+    pub fn accept(
+        &mut self,
+        f: Frame,
+        bytes: &[u8],
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let chunks = f.len.div_ceil(CHUNK);
+        if f.ack {
+            if let Some(tx) = self.tx.as_mut() {
+                tx.acknowledge(f, stats);
+                if tx.base == tx.header.len.div_ceil(CHUNK) {
+                    self.tx = None;
+                }
+            }
+            return Ok(None);
+        }
+        let ack = |i: usize, mask: u16| Frame {
+            reply: !f.reply,
+            ack: true,
+            i,
+            mask,
+            ..f
+        };
+        if f.start < self.rx_psn {
+            stats.duplicates += 1;
+            if f.start + chunks as u64 <= self.rx_psn {
+                ack(chunks, 0).send(io, &[], stats)?;
+            }
+            return Ok(None);
+        }
+        if f.start != self.rx_psn || (!self.rx.is_empty() && self.rx.len() != f.len) {
+            return Ok(None);
+        }
+        if f.i < self.base || f.i >= self.base + WINDOW || self.mask & (1 << (f.i - self.base)) != 0
+        {
+            stats.duplicates += 1;
+            ack(self.base, self.mask).send(io, &[], stats)?;
+            return Ok(None);
+        }
+        self.tx = None;
+        if self.rx.is_empty() {
+            self.rx.resize(f.len, 0);
+            self.partial_since = Some(Instant::now());
+        }
+        let pos = f.i * CHUNK;
+        self.rx[pos..pos + bytes.len()].copy_from_slice(bytes);
+        self.mask |= 1 << (f.i - self.base);
+        while self.mask & 1 != 0 {
+            self.mask >>= 1;
+            self.base += 1;
+        }
+        // A completed request is implicitly acknowledged by its reliable reply.
+        if f.reply || self.base != chunks {
+            ack(self.base, self.mask).send(io, &[], stats)?;
+        }
+        if self.base < chunks {
+            return Ok(None);
+        }
+        self.rx_psn += chunks as u64;
+        self.base = 0;
+        self.partial_since = None;
+        if chunks > 1 {
+            stats.reassembled += 1;
+        }
+        Ok(Some(std::mem::take(&mut self.rx)))
+    }
+}

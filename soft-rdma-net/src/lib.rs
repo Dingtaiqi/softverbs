@@ -1,7 +1,8 @@
-//! Connected datagram software RDMA. Single-flight requests, ACK on completion.
+//! SRD2 reliable sessions and the compatible SRD1 datagram API.
 //! IPv4 only. Use on trusted networks. CRC32 detects accidental corruption.
 #[cfg(windows)]
 pub mod rio;
+pub mod v2;
 mod wire;
 
 use soft_rdma_core::{Access, Device, Opcode, Status, WorkCompletion};
