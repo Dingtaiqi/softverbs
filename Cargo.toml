@@ -1,0 +1,15 @@
+[workspace]
+members = ["soft-rdma-core", "soft-rdma-shm", "soft-rdma-net", "soft-rdma-bench"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+soft-rdma-core = { path = "soft-rdma-core" }
+soft-rdma-shm = { path = "soft-rdma-shm" }
+soft-rdma-net = { path = "soft-rdma-net" }
+windows-sys = {version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security"]}

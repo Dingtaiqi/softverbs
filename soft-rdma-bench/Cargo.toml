@@ -1,0 +1,11 @@
+[package]
+name = "soft-rdma-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+soft-rdma-core.workspace = true
+soft-rdma-shm.workspace = true
+soft-rdma-net.workspace = true
