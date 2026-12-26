@@ -178,6 +178,8 @@ The server allows 30 seconds for initial HELLO. An established peer expires
 after three seconds of silence. Individual operations and incomplete assemblies
 also have a 15-second deadline. These limits trade recovery time for bounded
 failure. A fresh mapping or connected socket pair is needed for a new session.
-On Linux, abrupt termination of the SHM creator can leave its named object
-until cleanup. Use unique names.
-
+On Linux, the first SRD2 endpoint to close retires the shared name. A surviving
+endpoint can reclaim it even after the creator receives SIGKILL. A later close
+from the old session cannot unlink a replacement. Use unique names. If no
+endpoint can finish cleanup (for example, both processes die or the creator
+dies before attachment), the named object can remain until manual cleanup.

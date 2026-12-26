@@ -29,6 +29,18 @@ struct Mailbox {
     queues: [Ring<Packet>; 2],
 }
 
+impl Mailbox {
+    fn attach(&self) -> io::Result<()> {
+        if self.version.load(Acquire) != VERSION {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.claim
+            .compare_exchange(0, 1, Acquire, Relaxed)
+            .map_err(|_| ErrorKind::AlreadyExists)?;
+        Ok(())
+    }
+}
+
 // SAFETY: both rings start with equal counters. Only the unique producer
 // publishes slots, and only the opposite endpoint consumes them.
 unsafe impl ZeroLayout for Mailbox {}
@@ -64,13 +76,7 @@ impl Channel {
         if side == 0 {
             layout.version.store(VERSION, Release);
         } else {
-            if layout.version.load(Acquire) != VERSION {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            layout
-                .claim
-                .compare_exchange(0, 1, Acquire, Relaxed)
-                .map_err(|_| ErrorKind::AlreadyExists)?;
+            layout.attach()?;
         }
         LIVE.fetch_add(1, Relaxed);
         Ok(Self { map, side })
@@ -140,9 +146,22 @@ impl Transport for Channel {
 impl Drop for Channel {
     fn drop(&mut self) {
         let layout = self.map.layout();
+        // A successful attach changes claim from 0 to 1. On Linux the
+        // first closer atomically retires either state, excluding a late
+        // attach and ensuring only one old endpoint can unlink the name.
+        #[cfg(target_os = "linux")]
+        let owns_name = {
+            const RETIRED: u32 = 2;
+            layout
+                .claim
+                .swap(RETIRED, std::sync::atomic::Ordering::AcqRel)
+                != RETIRED
+        };
         layout.closed[self.side].store(1, Release);
         let peer = self.side ^ 1;
         self.map.signal(peer, &layout.queues[peer].tail);
+        #[cfg(target_os = "linux")]
+        self.map.set_unlink_on_drop(owns_name);
         LIVE.fetch_sub(1, Relaxed);
     }
 }
@@ -150,6 +169,24 @@ impl Drop for Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_a_retired_mapping_cannot_claim_or_remove_a_reused_name() -> io::Result<()> {
+        let name = format!("late_{}", std::process::id());
+        let creator = Channel::create(&name)?;
+        // Pause an opener after mmap but before it claims the channel.
+        let late = Mapping::<Mailbox>::map(&format!("v2-{name}"), false)?;
+        drop(creator);
+        let _next = Channel::create(&name)?;
+        assert_eq!(
+            late.layout().attach().unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        drop(late);
+        let _fresh = Channel::open(&name)?;
+        Ok(())
+    }
+
     #[test]
     fn exclusive_attach_resume_and_eof() -> io::Result<()> {
         let name = format!("framed_{}", std::process::id());
