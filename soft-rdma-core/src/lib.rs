@@ -1,5 +1,6 @@
-//! Transport-independent, single-SGE software verbs.
+//! Transport-independent software verbs and registered scatter/gather memory.
 #![forbid(unsafe_code)]
+pub mod verbs;
 use std::collections::VecDeque;
 use std::ops::{BitOr, Range};
 use std::sync::atomic::{AtomicU32, Ordering};
