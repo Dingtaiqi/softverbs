@@ -70,20 +70,32 @@ impl<'a> Bench<'a> {
     fn warmup(&self) -> usize {
         self.iterations.min(200)
     }
+    // Group very fast SHM operations to avoid quantizing Windows samples to zero.
+    fn batch(&self) -> usize {
+        if matches!(self.backend, "shm" | "shm-copy") {
+            32.min(self.iterations)
+        } else {
+            1
+        }
+    }
     fn measure(&self, mut op: impl FnMut() -> io::Result<()>) -> io::Result<Stats> {
         for _ in 0..self.warmup() {
             op()?
         }
-        let mut samples = Vec::with_capacity(self.iterations);
+        let batch = self.batch();
+        let mut samples = Vec::with_capacity(self.iterations.div_ceil(batch));
         let start = Instant::now();
-        for _ in 0..self.iterations {
+        for index in (0..self.iterations).step_by(batch) {
+            let count = batch.min(self.iterations - index);
             let t = Instant::now();
-            op()?;
-            samples.push(t.elapsed().as_nanos() as u64);
+            for _ in 0..count {
+                op()?
+            }
+            samples.push(t.elapsed().as_secs_f64() * 1e6 / count as f64);
         }
         let elapsed = start.elapsed().as_secs_f64();
-        samples.sort_unstable();
-        let quantile = |q: usize| samples[(q * self.iterations).div_ceil(100) - 1] as f64 / 1000.0;
+        samples.sort_unstable_by(f64::total_cmp);
+        let quantile = |q: usize| samples[(q * samples.len()).div_ceil(100) - 1];
         let mpps = self.iterations as f64 / elapsed / 1e6;
         Ok(Stats {
             p50: quantile(50),
@@ -238,12 +250,13 @@ impl<'a> Bench<'a> {
     }
     fn print(&self, s: Stats) {
         println!(
-            "backend={} mode={} bytes={} iterations={} warmup={} p50_us={:.3} p95_us={:.3} p99_us={:.3} MB_s={:.3} Mpps={:.6} verified=true",
+            "backend={} mode={} bytes={} iterations={} warmup={} batch={} p50_us={:.3} p95_us={:.3} p99_us={:.3} MB_s={:.3} Mpps={:.6} verified=true",
             self.backend,
             self.mode,
             self.bytes,
             self.iterations,
             self.warmup(),
+            self.batch(),
             s.p50,
             s.p95,
             s.p99,
