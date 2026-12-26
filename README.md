@@ -1,4 +1,4 @@
-# soft-rdma-rs
+# softverbs
 
 User-space RDMA semantics on Linux and Windows x86_64. The recommended
 [SRD2 API and acceptance guide](SRD2.md) covers multiple registered regions,
