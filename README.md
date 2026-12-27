@@ -4,7 +4,8 @@ Version 0.2.0 implements software RDMA semantics on Linux and Windows x86_64.
 [SRD2](SRD2.md) carries SEND, READ, WRITE, WRITE_WITH_IMM, 64-bit compare
 and swap (CAS) and fetch and add (FAA) over a shared-memory channel, UDP,
 TCP or Windows Winsock Registered I/O (RIO). It supports multiple registered
-regions, independent QPs, ordered batching on a single QP, scatter/gather,
+regions, independent QPs, overlapping messages and ordered batches on
+one QP, scatter/gather,
 4 MiB operations and selective retransmission. Use cooperating peers on a
 trusted network. This software does not implement hardware RoCE.
 
@@ -109,6 +110,10 @@ Build the release binary below and run these from its directory. Use
 The default payload is 64 bytes and all atomics operate on eight-byte words.
 
 ```sh
+soft-rdma-bench inflight shm 1000000 1
+soft-rdma-bench inflight shm 1000000 8
+soft-rdma-bench inflight udp 1000000 16
+soft-rdma-bench inflight udp 1000000 32
 soft-rdma-bench pipeline shm 1000000 1
 soft-rdma-bench pipeline shm 1000000 8
 soft-rdma-bench pipeline udp 1000000 16
@@ -120,9 +125,17 @@ soft-rdma-bench session-idle udp 2000
 ```
 
 Repeat the four depths with each backend. On Windows include
+`soft-rdma-bench inflight rio 1000000 32`,
 `soft-rdma-bench pipeline rio 1000000 32` and `soft-rdma-bench chaos rio`.
 Linux has no RIO backend. Selecting an unsupported backend returns an error.
 
+* `inflight BACKEND COUNT QD [BYTES]` sends up to QD independent messages
+  on one QP before reading the first reply. Each WR has its own PSN range,
+  response, retransmission state and latency sample. Compare the requester
+  `peak_inflight` with the responder `peak_unacked_replies` and verify
+  `inflight_requests=COUNT` and `batches=0` in the session statistics.
+  Use matching peers with this extension. The Rust entry point is
+  `v2::Queue::post_send_inflight`. The C ABI keeps its aggregate batch API.
 * `pipeline BACKEND COUNT QD [BYTES]` sends one ordered request containing
   up to QD real work requests on one QP. It checks payloads, receive IDs,
   immediate data, atomic old values, final words and resource release. The
@@ -185,7 +198,7 @@ is intentionally outside Git and will be removed by cargo clean.
 
 Use the release executable for measurements. On Windows run the matching
 `soft-rdma-bench.exe`. The original `verify` and `run` commands retain their SRD1 and alias-mapping
-contracts for comparison. Use `pipeline`, `chaos`, `soak` and `regress` for SRD2.
+contracts for comparison. Use `inflight`, `pipeline`, `chaos`, `soak` and `regress` for SRD2.
 
 ```sh
 soft-rdma-bench verify

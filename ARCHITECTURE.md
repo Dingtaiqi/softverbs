@@ -67,7 +67,7 @@ through the Rust transport API.
 
 ## Reliable sessions
 
-[SRD2](SRD2.md) is shared by the pipeline, chaos, soak and regression
+[SRD2](SRD2.md) is shared by the inflight, pipeline, chaos, soak and regression
 commands. The `soft-rdma-core` crate owns `Registry`, `Verbs` and the `Transport`
 trait. The `soft-rdma-net::v2` module owns the protocol and worker, with a
 connected UDP or RIO socket, a framed TCP stream or a `soft-rdma-shm::Channel`
@@ -91,13 +91,37 @@ arithmetic operation. The registered storage has two implementations.
   is part of the immutable reply image. The client scatters successful
   results into registered memory before reporting completion.
 
-A session epoch and a QP number select a receive lane. Its message sequence
-is the starting PSN. The contiguous receive watermark advances only after
-reassembly. Earlier starts never enter the executor again. A duplicate can
-prompt a fast resend of a cached fragment, and the original reply timers
-continue to run. The next request on that QP confirms receipt of the previous
-reply. This bounds replay storage to one outstanding reply per QP. A new
-session cannot recover results from an old session.
+The replay key is the session epoch, QP number and message start PSN. A
+new session cannot recover results from an old session. A duplicate request
+can prompt a fast resend of a cached fragment, and the original reply timers
+continue to run. Ordinary operations retain one outstanding reply per QP.
+
+### Independent messages on one QP
+
+`Queue::post_send_inflight` gives one worker job up to 32 individually
+encoded requests. The worker starts all of them before reading the first
+response. A window uses one data QP, one receive queue and one session.
+Each message owns its fragment, retransmit and reply cache state. The QP
+reserves 64 PSNs per message in each direction. No results depend on the
+length of another message or on which of its siblings succeeded. The frame
+header distinguishes this bounded window from an ordinary request.
+
+Incoming fragments are routed by QP, direction, width, ordinal and PSN.
+Completed requests wait for a contiguous prefix. A later request within
+the same window cannot acknowledge its predecessors' replies. Individual
+ACKs release those replies. Starting a subsequent window or ordinary
+operation on that QP also confirms delivery of the complete prior window.
+A per-QP deadline covers the whole window, including any missing first
+fragment. The server can dispatch unrelated QPs while a gap is open.
+
+The worker publishes ordered replies to a bounded channel. The submitting
+thread scatters each result and records its latency independently. This
+is a fixed window with a drain between calls. A transport error invalidates
+the session. A prefix may have reached local memory and additional work may
+have executed remotely. There is no rollback or automatic replay across
+sessions.
+
+### Aggregate messages and completion queues
 
 A data batch holds up to 64 WRs and consumes a single request/reply round trip
 on one QP. The server preflights the framing and response space, then processes
