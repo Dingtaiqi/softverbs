@@ -1177,6 +1177,16 @@ mod boundary_tests {
         assert_eq!(flow.available(), 0);
         drop(lane);
         assert_eq!(flow.available(), 2);
+        // A fresh message after all old slots retire must use *both*
+        // credits at the floor, even when no prior fragment is outstanding.
+        let mut next = Lane::new(flow.clone());
+        let sent = io.0.len();
+        next.start(1, 1, false, vec![1; CHUNK * 4], &mut io, &mut stats)
+            .unwrap();
+        assert_eq!(io.0.len() - sent, 2);
+        assert_eq!(flow.available(), 0);
+        drop(next);
+        assert_eq!(flow.available(), 2);
     }
 
     #[test]
