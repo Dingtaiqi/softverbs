@@ -69,6 +69,16 @@ pub(super) fn split_batch(p: &[u8]) -> StdResult<Vec<&[u8]>, Status> {
     Ok(out)
 }
 
+pub(super) fn atomic_results(p: &[u8]) -> u64 {
+    match p.first() {
+        Some(14 | 15) => 1,
+        Some(&BATCH) => split_batch(p).map_or(0, |entries| {
+            entries.iter().filter(|r| matches!(r[0], 14 | 15)).count() as u64
+        }),
+        _ => 0,
+    }
+}
+
 pub(super) fn append_record(out: &mut Vec<u8>, record: &[u8]) {
     out.extend_from_slice(&(record.len() as u32).to_be_bytes());
     out.extend_from_slice(record);
@@ -124,10 +134,18 @@ fn data_request(p: &[u8]) -> StdResult<(WorkRequest, &[u8]), Status> {
 }
 
 struct Server {
+    config: Config,
+    observer: Observer,
     verbs: Verbs,
     access: Access,
     lanes: HashMap<u32, Lane>,
     stats: Stats,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.observer.clear();
+    }
 }
 
 impl Server {
@@ -178,13 +196,15 @@ impl Server {
             }
             (0, OPEN) if n == 1 => {
                 let id = v.open()?;
-                self.lanes.insert(id, Lane::default());
+                self.lanes
+                    .insert(id, Lane::new(self.observer.open(id, self.config)));
                 answer.extend_from_slice(&id.to_be_bytes());
             }
             (0, CLOSE) if n == 5 => {
                 let id = word(p, 1);
                 v.close(id)?;
                 self.lanes.remove(&id);
+                self.observer.close(id);
             }
             (0, REGISTER) if n == 9 => {
                 let access = Access::from_bits(word(p, 5)).ok_or(Status::RemAccessErr)?;
@@ -247,12 +267,29 @@ impl Server {
 
 /// Serve one session. The peer may provision bounded MRs and receive queues
 /// within the supplied access ceiling. Only use on trusted transports.
-pub fn serve(mut io: impl Transport, access: Access) -> io::Result<Stats> {
+pub fn serve(io: impl Transport, access: Access) -> io::Result<Stats> {
+    serve_with(io, access, Config::default())
+}
+
+pub fn serve_with(io: impl Transport, access: Access, config: Config) -> io::Result<Stats> {
+    serve_observed(io, access, config, Observer::default())
+}
+
+/// Serve one connection while a caller retains a clone of its observer.
+pub fn serve_observed(
+    mut io: impl Transport,
+    access: Access,
+    config: Config,
+    observer: Observer,
+) -> io::Result<Stats> {
+    observer.claim()?;
     let mut server = Server {
         verbs: Verbs::default(),
         access,
         stats: Stats::default(),
-        lanes: HashMap::from([(0, Lane::default()), (HEART, Lane::default())]),
+        lanes: HashMap::from([0, HEART].map(|id| (id, Lane::new(observer.open(id, config))))),
+        config,
+        observer,
     };
     let mut epoch = 0;
     let mut last = Instant::now();
@@ -261,6 +298,7 @@ pub fn serve(mut io: impl Transport, access: Access) -> io::Result<Stats> {
     loop {
         if closing && !server.lanes[&0].busy() {
             server.stats.remaining = server.verbs.allocated();
+            server.stats.metrics = server.observer.metrics();
             return Ok(server.stats);
         }
         if last.elapsed()
@@ -343,6 +381,8 @@ mod tests {
     #[test]
     fn reject_bad_tail_or_unbounded_reply_before_mutation() {
         let mut server = Server {
+            config: Config::default(),
+            observer: Observer::default(),
             verbs: Verbs::default(),
             access: Access::ALL,
             lanes: HashMap::new(),

@@ -2,7 +2,8 @@
 //! fragment i is start + i. A SACK acknowledges all PSNs below start + i plus
 //! the set bits relative to i. A new message never reuses an earlier PSN.
 use super::*;
-use std::collections::VecDeque;
+use metrics::Flow;
+use std::{collections::VecDeque, rc::Rc};
 
 // Independent request/reply pairs reserve a disjoint PSN range in each
 // direction. A 4 MiB transfer with its header needs at most 3496
@@ -13,10 +14,10 @@ const STRIDE: u64 = 4096;
 const MORE: u8 = 0x80;
 const _: () = assert!((MAX_INFLIGHT_BYTES + 21).div_ceil(CHUNK) <= STRIDE as usize);
 const HEADER: usize = 40;
-const CHUNK: usize = 1200;
+pub(super) const CHUNK: usize = 1200;
 const WINDOW: usize = 12;
-const RTO_MS: u64 = 8;
-const RETRIES: u8 = 8;
+pub(super) const RTO_MS: u64 = 8;
+pub(super) const RETRIES: u8 = 8;
 pub(super) const PACKET: usize = HEADER + CHUNK;
 
 #[derive(Clone, Copy, Debug)]
@@ -103,7 +104,7 @@ impl Frame {
         }
         Some((f, &p[HEADER..]))
     }
-    fn ack_all(self, io: &mut dyn Transport, stats: &mut Stats) -> io::Result<()> {
+    fn ack_all(self, io: &mut dyn Transport, stats: &mut Stats, flow: &Flow) -> io::Result<()> {
         Self {
             reply: !self.reply,
             ack: true,
@@ -111,9 +112,15 @@ impl Frame {
             mask: 0,
             ..self
         }
-        .send(io, &[], stats)
+        .send(io, &[], stats, flow)
     }
-    fn send(self, io: &mut dyn Transport, data: &[u8], stats: &mut Stats) -> io::Result<()> {
+    fn send(
+        self,
+        io: &mut dyn Transport,
+        data: &[u8],
+        stats: &mut Stats,
+        flow: &Flow,
+    ) -> io::Result<()> {
         let mut bytes = [0u8; PACKET];
         let p = &mut bytes[..HEADER + data.len()];
         p[..4].copy_from_slice(b"SRD2");
@@ -131,33 +138,59 @@ impl Frame {
         let check = crc(p);
         p[36..40].copy_from_slice(&check.to_be_bytes());
         io.transmit(p)?;
+        flow.send(p.len());
         stats.sent += 1;
         Ok(())
     }
 }
 
 struct Slot {
+    sent: Instant,
+    replayed: bool,
     deadline: Instant,
     attempts: u8,
     received: bool,
 }
 
 struct Flight {
+    flow: Rc<Flow>,
     header: Frame,
     payload: Vec<u8>,
     base: usize,
     slots: VecDeque<Slot>,
 }
 
+impl Drop for Flight {
+    fn drop(&mut self) {
+        // An implicit ACK, superseded reply or aborted session releases all
+        // remaining unsacked slots exactly once.
+        self.flow
+            .release(self.slots.iter().filter(|s| !s.received).count());
+    }
+}
+
 impl Flight {
     fn credit(&self) -> usize {
-        // Share 32 fragment credits across a concurrent message window.
-        // The original 12-fragment cap still applies independently. This
-        // keeps the first burst below the SHM/RIO receive ring capacity.
-        let credit = MAX_INFLIGHT / self.header.width.max(1) as usize;
-        WINDOW
-            .min(credit)
+        let limit = if self.base == 0 && self.slots.is_empty() {
+            // Share the initial burst. Later a lone large message can use
+            // credits vacated by smaller siblings.
+            WINDOW.min(MAX_INFLIGHT / self.header.width.max(1) as usize)
+        } else {
+            WINDOW
+        };
+        limit
+            .min(self.slots.len() + self.flow.available())
             .min(self.header.len.div_ceil(CHUNK) - self.base)
+    }
+
+    fn implicit_ack(&self) {
+        if !self.header.reply
+            && let Some(s) = self.slots.iter().rev().find(|s| !s.received)
+            && s.attempts == 1
+            && !s.replayed
+        {
+            self.flow.rtt(s.sent.elapsed());
+        }
     }
 
     fn progress(
@@ -184,8 +217,11 @@ impl Flight {
 
     fn send_window(&mut self, io: &mut dyn Transport, stats: &mut Stats) -> io::Result<()> {
         let now = Instant::now();
-        let limit = self.credit();
+        let limit = self.credit().max(self.slots.len());
+        self.flow.reserve(limit - self.slots.len());
         self.slots.resize_with(limit, || Slot {
+            sent: now,
+            replayed: false,
             deadline: now,
             attempts: 0,
             received: false,
@@ -205,8 +241,10 @@ impl Flight {
             let start = i * CHUNK;
             let data = &self.payload[start..(start + CHUNK).min(self.payload.len())];
             let frame = Frame { i, ..self.header };
-            frame.send(io, data, stats)?;
+            slot.sent = Instant::now();
+            frame.send(io, data, stats, &self.flow)?;
             if slot.attempts != 0 {
+                self.flow.retransmit();
                 stats.retransmits += 1;
             }
             let rto = (RTO_MS << slot.attempts).min(512);
@@ -223,14 +261,31 @@ impl Flight {
         {
             return;
         }
+        let mut sample = None;
+        let mut released = 0;
         for (j, slot) in self.slots.iter_mut().enumerate() {
+            if slot.received {
+                continue;
+            }
             let i = self.base + j;
-            if i < f.i {
-                slot.received = true;
-            } else if i - f.i < WINDOW && f.mask & (1 << (i - f.i)) != 0 && !slot.received {
-                slot.received = true;
+            if i >= f.i {
+                if i - f.i >= WINDOW || f.mask & (1 << (i - f.i)) == 0 {
+                    continue;
+                }
+                self.flow.sack_hit();
                 stats.sack_hits += 1;
             }
+            slot.received = true;
+            released += 1;
+            // One sample per ACK, preferring the most recently sent newly
+            // confirmed fragment. Never sample a retransmission.
+            if slot.attempts == 1 && !slot.replayed {
+                sample = Some(slot.sent);
+            }
+        }
+        self.flow.release(released);
+        if let Some(sent) = sample {
+            self.flow.rtt(sent.elapsed());
         }
         while self.slots.pop_front_if(|s| s.received).is_some() {
             self.base += 1;
@@ -266,6 +321,7 @@ impl Inflight {
         let index = (seq % width) as usize;
         // The checked reservation covers both directions and this offset.
         let offset = seq * STRIDE;
+        let flow = self.messages[index].wire.flow.clone();
         self.messages[index] = Message {
             seq,
             wire: Lane {
@@ -273,7 +329,7 @@ impl Inflight {
                 index: index as u8,
                 tx_psn: self.tx_first + offset,
                 rx_psn: self.rx_first + offset,
-                ..Lane::default()
+                ..Lane::new(flow)
             },
             sent: Instant::now(),
             ready: None,
@@ -305,8 +361,9 @@ impl Inflight {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Lane {
+    flow: Rc<Flow>,
+    cached_atomics: u64,
     width: u8,
     more: bool,
     index: u8,
@@ -325,7 +382,33 @@ pub(super) struct Lane {
     partial_since: Option<Instant>,
 }
 
+#[cfg(test)]
+impl Default for Lane {
+    fn default() -> Self {
+        Self::new(Observer::default().open(1, Config::default()))
+    }
+}
+
 impl Lane {
+    pub fn new(flow: Rc<Flow>) -> Self {
+        Self {
+            flow,
+            cached_atomics: 0,
+            width: 0,
+            more: false,
+            index: 0,
+            inflight: None,
+            tx_psn: 0,
+            rx_psn: 0,
+            replay_start: None,
+            tx: None,
+            rx: Vec::new(),
+            base: 0,
+            mask: 0,
+            partial_since: None,
+        }
+    }
+
     fn reserve(&mut self, width: u8) -> io::Result<&mut Inflight> {
         if !(1..=MAX_INFLIGHT as u8).contains(&width)
             || self.width != 0
@@ -350,7 +433,7 @@ impl Lane {
                         index,
                         tx_psn: tx_first + offset,
                         rx_psn: rx_first + offset,
-                        ..Lane::default()
+                        ..Lane::new(self.flow.clone())
                     },
                     sent: since,
                     ready: None,
@@ -420,6 +503,7 @@ impl Lane {
         stats: &mut Stats,
     ) -> io::Result<()> {
         debug_assert_ne!(f.width, 0);
+        self.flow.receive(HEADER + payload.len(), f.mask != 0);
         if !f.reply && !f.ack && f.start - u64::from(f.index) * STRIDE == self.rx_psn {
             if !self.rx.is_empty()
                 || self.inflight.as_ref().is_some_and(|w| !w.done())
@@ -433,7 +517,7 @@ impl Lane {
         let old_end = self.inflight.as_ref().map_or(self.rx_psn, |w| w.rx_first);
         if !f.ack && f.start + f.len.div_ceil(CHUNK) as u64 <= old_end {
             stats.duplicates += 1;
-            f.ack_all(io, stats)?;
+            f.ack_all(io, stats, &self.flow)?;
             return Ok(());
         }
         let Some(w) = self.inflight.as_mut() else {
@@ -457,7 +541,7 @@ impl Lane {
         if seq < prev {
             if !f.ack {
                 stats.duplicates += 1;
-                f.ack_all(io, stats)?;
+                f.ack_all(io, stats, &self.flow)?;
             }
             return Ok(());
         }
@@ -489,7 +573,7 @@ impl Lane {
                 // While a prior gap is repaired the peer can stop retrying
                 // this complete request. Its ordered reply will follow.
                 if !f.reply {
-                    f.ack_all(io, stats)?;
+                    f.ack_all(io, stats, &self.flow)?;
                 }
             }
             m.ready = Some(bytes);
@@ -593,6 +677,7 @@ impl Lane {
             .checked_add(len.div_ceil(CHUNK) as u64)
             .ok_or(ErrorKind::InvalidData)?;
         let mut tx = Flight {
+            flow: self.flow.clone(),
             header,
             payload,
             base: 0,
@@ -614,8 +699,16 @@ impl Lane {
             if !w.done() && now.duration_since(w.since) >= OP_TIMEOUT {
                 return Err(ErrorKind::TimedOut.into());
             }
-            for m in &mut w.messages {
+            // Begin at the ordered head, not array index zero after a wrap.
+            // Pending retries remain eligible even while cwnd is exhausted.
+            let width = w.messages.len();
+            let first = w.ordered as usize % width;
+            for i in 0..width {
+                let m = &mut w.messages[(first + i) % width];
                 if let Some(tx) = &mut m.wire.tx {
+                    if tx.base == 0 && tx.slots.is_empty() {
+                        m.sent = now;
+                    }
                     tx.progress(now, io, stats, wait)?;
                 }
             }
@@ -640,6 +733,9 @@ impl Lane {
         io: &mut dyn Transport,
         stats: &mut Stats,
     ) -> io::Result<Option<Vec<u8>>> {
+        if self.width == 0 {
+            self.flow.receive(HEADER + bytes.len(), f.mask != 0);
+        }
         let chunks = f.len.div_ceil(CHUNK);
         if f.ack {
             if let Some(tx) = self.tx.as_mut() {
@@ -663,8 +759,9 @@ impl Lane {
                 && f.i == 0
                 && self.replay_start == Some(f.start)
                 && f.start + chunks as u64 == self.rx_psn
-                && let Some(tx) = &self.tx
+                && let Some(tx) = &mut self.tx
                 && tx.header.reply
+                && !tx.slots.is_empty()
             {
                 // Fast replay one outstanding fragment, at most once per
                 // request. Further repair uses the normal bounded RTOs.
@@ -674,13 +771,15 @@ impl Lane {
                     i: tx.base,
                     ..tx.header
                 }
-                .send(io, data, stats)?;
+                .send(io, data, stats, &self.flow)?;
+                tx.slots[0].replayed = true;
+                self.flow.replay(self.cached_atomics);
                 self.replay_start = None;
                 stats.replays += 1;
                 stats.retransmits += 1;
             }
             if f.start + chunks as u64 <= self.rx_psn {
-                ack(chunks, 0).send(io, &[], stats)?;
+                ack(chunks, 0).send(io, &[], stats, &self.flow)?;
             }
             return Ok(None);
         }
@@ -696,10 +795,15 @@ impl Lane {
         if f.i < self.base || f.i >= self.base + WINDOW || self.mask & (1 << (f.i - self.base)) != 0
         {
             stats.duplicates += 1;
-            ack(self.base, self.mask).send(io, &[], stats)?;
+            ack(self.base, self.mask).send(io, &[], stats, &self.flow)?;
             return Ok(None);
         }
         self.inflight = None;
+        if f.reply
+            && let Some(tx) = &self.tx
+        {
+            tx.implicit_ack();
+        }
         self.tx = None;
         if self.rx.is_empty() {
             self.rx.resize(f.len, 0);
@@ -714,12 +818,15 @@ impl Lane {
         }
         // A completed request is implicitly acknowledged by its reliable reply.
         if f.reply || self.base != chunks {
-            ack(self.base, self.mask).send(io, &[], stats)?;
+            ack(self.base, self.mask).send(io, &[], stats, &self.flow)?;
         }
         if self.base < chunks {
             return Ok(None);
         }
         self.replay_start = (!f.reply).then_some(f.start);
+        if !f.reply {
+            self.cached_atomics = protocol::atomic_results(&self.rx);
+        }
         self.rx_psn += chunks as u64;
         self.base = 0;
         self.partial_since = None;
@@ -756,7 +863,7 @@ mod tests {
         let (mut a, mut b) = Socket::pair("udp")?;
         let mut buf = [0; PACKET];
         let mut stats = Stats::default();
-        packet().send(&mut a, b"hello", &mut stats)?;
+        packet().send(&mut a, b"hello", &mut stats, &Lane::default().flow)?;
         let n = b.receive(&mut buf, Duration::from_secs(1))?;
         assert_eq!(Frame::decode(&buf[..n]).unwrap().1, b"hello");
         for i in 0..n {
@@ -788,7 +895,7 @@ mod tests {
                 ..packet()
             },
         ] {
-            f.send(&mut a, &[], &mut stats)?;
+            f.send(&mut a, &[], &mut stats, &Lane::default().flow)?;
             let n = b.receive(&mut buf, Duration::from_secs(1))?;
             assert!(Frame::decode(&buf[..n]).is_none());
         }
@@ -916,7 +1023,8 @@ mod boundary_tests {
                 ..frame()
             },
         ] {
-            f.send(&mut io, &[1], &mut stats).unwrap();
+            f.send(&mut io, &[1], &mut stats, &Lane::default().flow)
+                .unwrap();
             assert!(Frame::decode(io.0.last().unwrap()).is_none());
         }
     }

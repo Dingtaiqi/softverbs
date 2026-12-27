@@ -31,8 +31,14 @@ struct Pending {
     remove: u32,
 }
 
-fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<Stats> {
-    let mut lanes = HashMap::from([(0, Lane::default()), (HEART, Lane::default())]);
+fn run(
+    mut io: impl Transport,
+    jobs: Receiver<Job>,
+    epoch: u64,
+    config: Config,
+    observer: Observer,
+) -> io::Result<Stats> {
+    let mut lanes = HashMap::from([0, HEART].map(|id| (id, Lane::new(observer.open(id, config)))));
     let mut pending: HashMap<u32, Pending> = HashMap::new();
     let mut stats = Stats::default();
     let mut buf = [0; wire::PACKET + 1];
@@ -153,10 +159,12 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
         if bytes[0] == 0 {
             match j.opcode {
                 OPEN if bytes.len() == 5 => {
-                    lanes.insert(word(&bytes, 1), Lane::default());
+                    let id = word(&bytes, 1);
+                    lanes.insert(id, Lane::new(observer.open(id, config)));
                 }
                 CLOSE => {
                     lanes.remove(&j.remove);
+                    observer.close(j.remove);
                 }
                 1 | 3..=5 | 14 | 15 => stats.operations += 1,
                 BATCH => {
@@ -193,12 +201,14 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
                     Err(_) => break,
                 }
             }
+            stats.metrics = observer.metrics();
             return Ok(stats);
         }
     }
 }
 
 struct Shared {
+    observer: Observer,
     tx: Option<SyncSender<Job>>,
     control: Mutex<()>,
     worker: Mutex<Option<JoinHandle<io::Result<Stats>>>>,
@@ -219,6 +229,10 @@ pub struct Client(Arc<Shared>);
 
 impl Client {
     pub fn connect(io: impl Transport + 'static) -> io::Result<Self> {
+        Self::connect_with(io, Config::default())
+    }
+
+    pub fn connect_with(io: impl Transport + 'static, config: Config) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -231,19 +245,26 @@ impl Client {
         let (tx, rx) = mpsc::sync_channel(32);
         let dead = Arc::new(AtomicBool::new(false));
         let failed = dead.clone();
+        let observer = Observer::default();
+        let live = observer.clone();
         let worker = thread::Builder::new().name("srd2".into()).spawn(move || {
-            let result = run(io, rx, epoch);
+            let result = run(io, rx, epoch, config, live);
             failed.store(true, Ordering::Release);
             result
         })?;
         let c = Self(Arc::new(Shared {
             tx: Some(tx),
+            observer,
             dead,
             control: Mutex::new(()),
             worker: Mutex::new(Some(worker)),
         }));
         c.call(0, vec![HELLO])?;
         Ok(c)
+    }
+    /// Sample this endpoint without submitting work to the transport.
+    pub fn metrics(&self) -> Metrics {
+        self.0.observer.metrics()
     }
     pub fn is_closed(&self) -> bool {
         self.0.dead.load(Ordering::Acquire)
@@ -313,9 +334,15 @@ impl Client {
         if r.len() != 5 {
             return Err(Error::from(ErrorKind::InvalidData).into());
         }
+        let id = word(&r, 1);
         Ok(Queue {
             client: self.clone(),
-            id: word(&r, 1),
+            metrics: self
+                .0
+                .observer
+                .lookup(id)
+                .ok_or_else(|| Error::from(ErrorKind::InvalidData))?,
+            id,
             closed: false,
         })
     }
@@ -345,11 +372,16 @@ pub struct TimedCompletion {
 /// QP, but different queues run concurrently on the same transport.
 pub struct Queue {
     client: Client,
+    metrics: Arc<metrics::Counters>,
     id: u32,
     closed: bool,
 }
 
 impl Queue {
+    /// The counters remain available after close through this queue handle.
+    pub fn metrics(&self) -> Metrics {
+        self.metrics.snapshot()
+    }
     pub fn id(&self) -> u32 {
         self.id
     }

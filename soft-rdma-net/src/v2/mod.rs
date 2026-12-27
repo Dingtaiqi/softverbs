@@ -4,11 +4,16 @@
 //! receive CQ. Move separate queues to concurrent callers. A single worker
 //! multiplexes them and advances heartbeats even with no application traffic.
 mod client;
+mod congestion;
+mod metrics;
 mod protocol;
+pub mod simulation;
 mod transport;
 mod wire;
 pub use client::{Client, Queue, TimedCompletion};
-pub use protocol::{RemoteSge, serve};
+pub use congestion::{Config, Gradient};
+pub use metrics::{Metrics, Observer};
+pub use protocol::{RemoteSge, serve, serve_observed, serve_with};
 pub use soft_rdma_core::verbs::{Registry, Sge, Transport};
 use soft_rdma_core::{
     Access, Opcode, RemoteRegion, Status, WorkCompletion, WorkRequest,
@@ -64,6 +69,8 @@ pub struct Stats {
     pub receives: u64,
     /// MR count, bytes, QPs, posted receives and CQEs at FIN, before Drop.
     pub remaining: (usize, usize, usize, usize, usize),
+    /// Final snapshot after the last transport frame.
+    pub metrics: Metrics,
 }
 
 #[derive(Debug)]
