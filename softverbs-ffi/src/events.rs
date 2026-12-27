@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Per-context, one-shot completion notifications. The lock order is
 //! submission -> CQ -> channel. An event waiter holds no session/CQ lock
 //! and consumes an event, never a work completion.

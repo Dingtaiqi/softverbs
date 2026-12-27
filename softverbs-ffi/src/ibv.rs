@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! libibverbs-style RC source subset. C objects are stable projections of
 //! private, per-context state. The directory identifies owners by address
 //! without dereferencing foreign handles. No process-global lock is held

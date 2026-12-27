@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! A version-independent copy, never a pointer into the worker's counters.
 use soft_rdma_net::v2::Metrics;
 

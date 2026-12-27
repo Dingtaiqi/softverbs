@@ -1,6 +1,7 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # softverbs architecture
 
-Version 0.4.0 is a user-space, two-peer research transport. The data path is written in
+Version 0.4.1 is a user-space, two-peer research transport. The data path is written in
 Rust. Neither hardware verbs nor a kernel driver are required.
 
 ```text

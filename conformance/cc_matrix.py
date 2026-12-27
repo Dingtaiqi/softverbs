@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Collect each arm once and write identical measurements to JSON and CSV."""
 
 import argparse

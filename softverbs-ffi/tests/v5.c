@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Standalone consumer of only the public header and OS threading APIs. */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L

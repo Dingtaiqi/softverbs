@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Compile as C99. Only the public source adapter and the dynamic library
  * are needed. No system RDMA headers, drivers or ibverbs library. */
 #ifndef _WIN32

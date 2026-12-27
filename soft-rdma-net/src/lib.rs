@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! SRD2 reliable sessions and the compatible SRD1 datagram API.
 //! IPv4 only. Use on trusted networks. CRC32 detects accidental corruption.
 #[cfg(windows)]
@@ -339,3 +340,11 @@ mod reliability_tests {
         assert_eq!(c.finish().unwrap_err().kind(), ErrorKind::BrokenPipe);
     }
 }
+
+#[cfg(test)]
+#[path = "../../proto-proptest/src/contract_data.rs"]
+mod contract_data;
+
+#[cfg(test)]
+#[path = "../../proto-proptest/src/v5.rs"]
+mod v5_contracts;

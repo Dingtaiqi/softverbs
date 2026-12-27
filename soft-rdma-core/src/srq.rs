@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! A shared receive FIFO. The consumer checks the head and commits its
 //! effect under one lock. Rejected work cannot steal a receive or a wakeup.
 use crate::{Status, verbs::DEPTH};

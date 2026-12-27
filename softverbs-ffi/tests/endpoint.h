@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Explicit loopback endpoints for the two standalone C99 consumers.
  * The caller chooses free ports and starts a separate --serve process. */
 #ifndef SOFTVERBS_TEST_ENDPOINT_H

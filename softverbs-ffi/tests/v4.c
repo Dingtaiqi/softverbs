@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Standalone C99 consumer. Link only the installed public ABI and OS threads.
  * No arguments run all available private transports. For a separate server,
  * run --serve udp SERVER_PORT CLIENT_PORT, then --connect udp with the same

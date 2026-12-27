@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Loss evidence shared by the SRD2 sender and deterministic simulation.
 //! Ordinals identify first transmissions within one direction of one QP.
 //! A retransmitted packet is never a timing or reordering sample.

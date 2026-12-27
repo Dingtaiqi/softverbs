@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Only the immutable C projections of each object are exposed to callers.
 //! Rust registries, reference counts and OS handles stay private.
 use std::ffi::c_void;

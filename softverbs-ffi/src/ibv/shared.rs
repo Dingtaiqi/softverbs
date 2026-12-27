@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Context-owned receive pools. The responder owns the posted buffers.
 //! The local FIFO retains descriptors for delivery into registered memory.
 use super::*;

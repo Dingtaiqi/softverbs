@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use std::cell::UnsafeCell;
 use std::sync::atomic::{
     AtomicU32,
@@ -79,3 +80,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../proto-proptest/src/ring.rs"]
+mod contracts;

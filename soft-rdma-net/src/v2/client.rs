@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use super::{protocol::*, *};
 use soft_rdma_core::verbs::ReadSnapshot;
 use std::{
@@ -742,7 +743,11 @@ impl Prepared {
     }
 }
 
-fn encode(memory: &Registry, wr: WorkRequest, sg: &[Sge]) -> std::result::Result<Vec<u8>, Status> {
+pub(super) fn encode(
+    memory: &Registry,
+    wr: WorkRequest,
+    sg: &[Sge],
+) -> std::result::Result<Vec<u8>, Status> {
     if wr.opcode == Opcode::Recv {
         return Err(Status::BadOpcode);
     }

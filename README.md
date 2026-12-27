@@ -1,6 +1,7 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # softverbs
 
-Version 0.4.0 implements software RDMA semantics on Linux and Windows x86_64.
+Version 0.4.1 implements software RDMA semantics on Linux and Windows x86_64.
 [SRD2](SRD2.md) carries SEND, READ, WRITE, WRITE_WITH_IMM, 64-bit compare
 and swap (CAS) and fetch and add (FAA) over a shared-memory channel, UDP,
 TCP or Windows Winsock Registered I/O (RIO). It supports multiple registered
@@ -9,7 +10,7 @@ one QP, scatter/gather, sliding credits for independent 4 MiB operations,
 shared receive queues, RTT-gradient feedback and selective retransmission. Use cooperating peers on a
 trusted network. This software does not implement hardware RoCE.
 
-## Version 0.4.0
+## Version 0.4.1
 
 The [C99 interface](include/softverbs.h) retains ABI 1 and the previous
 structure layouts. The [V5 client](softverbs-ffi/tests/v5.c) shows two
@@ -217,7 +218,14 @@ int main(void) {
   for shared CQs, failed sessions and shutdown. Close all contexts and join
   all caller threads before unloading the library.
 
-## Version 0.4.0 checks
+## Version 0.4.1 checks
+
+[Protocol contract checks](PROTOCOL_ROBUSTNESS.md) include reproducible
+SRD1, SRD2 and SHM workloads in a separate offline workspace. The
+[concurrency record](UNSAFE_AUDIT.md) gives the state counts, production
+thread tests and assumptions behind the ring and completion checks.
+The bounded model uses the standard library. Loom and Miri were unavailable
+in the validation toolchain.
 
 Build the release binary below and run these from its directory. Use
 `soft-rdma-bench.exe` on Windows. Each pipeline run launches a child responder.

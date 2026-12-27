@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Paired, seeded comparisons. Inject complete SRD2 request frames before
 //! handing them to the actual socket, stream or shared memory transport.
 //! For TCP this models message impairment above the stream framing layer.

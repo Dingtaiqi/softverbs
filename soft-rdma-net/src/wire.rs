@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use super::MAX_PAYLOAD;
 use soft_rdma_core::Status;
 use std::io::{self, ErrorKind};
@@ -169,3 +170,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../proto-proptest/src/srd1.rs"]
+mod contracts;

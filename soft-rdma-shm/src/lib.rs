@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Named shared-memory software verbs for cooperating processes.
 //! Shared pages are a trusted protocol boundary. Never attach to arbitrary names.
 mod channel;
@@ -377,3 +378,7 @@ impl Endpoint {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../proto-proptest/src/contract_data.rs"]
+mod contract_data;

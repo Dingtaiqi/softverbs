@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic, single-QP, discrete-event model. It shares the production
 //! congestion controller, fragment size and retry policy. This is a model
 //! of queueing and ordered completion, not a hardware benchmark.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Concurrent QPs must all consume from one responder FIFO on a real
 //! mapping. Each successful receive must belong to its issuing QP.
 use soft_rdma_core::{Access, Opcode, Status};

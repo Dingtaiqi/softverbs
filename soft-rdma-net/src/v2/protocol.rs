@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 use std::result::Result as StdResult;
 
@@ -464,3 +465,7 @@ mod tests {
         assert_eq!(server.execute(q, &add).unwrap(), [0; 9]);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../proto-proptest/src/srd2.rs"]
+mod contracts;

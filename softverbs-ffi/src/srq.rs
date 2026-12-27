@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Local notification for the peer's receive FIFO. Session submission
 //! serializes posting, successful consumption and rearming. Waiting never
 //! holds a session or adapter state lock.

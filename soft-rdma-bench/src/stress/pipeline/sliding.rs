@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Independent messages, each with its own wire sequence, reply and timer.
 //! Every cycle has the same 3 data/READ pairs and 2 atomic WRs as pipeline.
 //! Keep the next phase in the same submit list. Drain the receive CQ only

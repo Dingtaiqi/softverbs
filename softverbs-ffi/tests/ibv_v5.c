@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Independent C99 client. Run without arguments on all private transports
  * or pass an explicit --connect endpoint to use a separate responder. */
 #ifndef _WIN32

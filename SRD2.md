@@ -1,6 +1,7 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # SRD2 sessions
 
-Version 0.4.0 retains the SRD2 user-space protocol for trusted peers with a compatible software
+Version 0.4.1 retains the SRD2 user-space protocol for trusted peers with a compatible software
 endpoint. It runs over connected IPv4 UDP, Windows Winsock RIO, a framed TCP
 stream or a private duplex named mapping. It implements software credit
 control and reliable ordering. It provides no authentication, encryption
@@ -199,7 +200,7 @@ Pure jitter or isolated packet loss may show little benefit from feedback.
 
 ### Paired V4 and V5 measurements
 
-Version 0.4.0 keeps V4 as the default. Use `Client::connect_mode` and
+Version 0.4.1 keeps V4 as the default. Use `Client::connect_mode` and
 `serve_mode` or `serve_observed_mode` with `CcMode::V5` at both ends.
 The C selector is `SV_CC_V5`. Fixed and V5 mode together are rejected.
 There is no new header field or mode negotiation.

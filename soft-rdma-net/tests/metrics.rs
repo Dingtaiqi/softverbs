@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Check both views of the same session using a deterministic duplex pipe.
 use soft_rdma_core::{Access, Opcode::*, Status};
 use soft_rdma_net::v2::{self, Client, Config, Observer, Registry, Transport};
