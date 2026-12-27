@@ -144,15 +144,41 @@ struct Flight {
 }
 
 impl Flight {
-    fn send_window(&mut self, io: &mut dyn Transport, stats: &mut Stats) -> io::Result<()> {
-        let now = Instant::now();
+    fn credit(&self) -> usize {
         // Share 32 fragment credits across a concurrent message window.
         // The original 12-fragment cap still applies independently. This
         // keeps the first burst below the SHM/RIO receive ring capacity.
         let credit = MAX_INFLIGHT / self.header.width.max(1) as usize;
-        let limit = WINDOW
+        WINDOW
             .min(credit)
-            .min(self.header.len.div_ceil(CHUNK) - self.base);
+            .min(self.header.len.div_ceil(CHUNK) - self.base)
+    }
+
+    fn progress(
+        &mut self,
+        now: Instant,
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+        wait: &mut Duration,
+    ) -> io::Result<()> {
+        // One clock sample for all slots of a QP. Only a newly opened
+        // credit or an expired timer needs a send attempt.
+        if self.slots.len() < self.credit()
+            || self.slots.iter().any(|s| !s.received && s.deadline <= now)
+        {
+            self.send_window(io, stats)?;
+        }
+        for s in &self.slots {
+            if !s.received {
+                *wait = (*wait).min(s.deadline.saturating_duration_since(now));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_window(&mut self, io: &mut dyn Transport, stats: &mut Stats) -> io::Result<()> {
+        let now = Instant::now();
+        let limit = self.credit();
         self.slots.resize_with(limit, || Slot {
             deadline: now,
             attempts: 0,
@@ -446,11 +472,16 @@ impl Lane {
         wait: &mut Duration,
     ) -> io::Result<()> {
         if let Some(w) = self.inflight.as_mut() {
-            if !w.done() && w.since.elapsed() >= OP_TIMEOUT {
+            let now = Instant::now();
+            // The entire window has one absolute deadline, including slots
+            // that have received no fragments because a request was lost.
+            if !w.done() && now.duration_since(w.since) >= OP_TIMEOUT {
                 return Err(ErrorKind::TimedOut.into());
             }
             for m in &mut w.messages {
-                m.wire.tick(io, stats, wait)?;
+                if let Some(tx) = &mut m.wire.tx {
+                    tx.progress(now, io, stats, wait)?;
+                }
             }
         }
         if self
@@ -460,13 +491,7 @@ impl Lane {
             return Err(ErrorKind::TimedOut.into());
         }
         if let Some(tx) = self.tx.as_mut() {
-            tx.send_window(io, stats)?;
-            let now = Instant::now();
-            for s in &tx.slots {
-                if !s.received {
-                    *wait = (*wait).min(s.deadline.saturating_duration_since(now));
-                }
-            }
+            tx.progress(Instant::now(), io, stats, wait)?;
         }
         Ok(())
     }
