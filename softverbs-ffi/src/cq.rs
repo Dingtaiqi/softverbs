@@ -1,6 +1,6 @@
 //! The C CQ carries the originating QP handle and can be closed while a
 //! consumer sleeps. No consumer needs the session's submission lock.
-use crate::{Id, Result, TIMEOUT, Wc};
+use crate::{Id, Result, TIMEOUT, Wc, events::Binding};
 use soft_rdma_core::Status;
 use std::{
     collections::VecDeque,
@@ -18,15 +18,28 @@ pub(crate) struct Cq {
     state: Mutex<State>,
     ready: Condvar,
     depth: usize,
+    binding: Option<Binding>,
 }
 
 impl Cq {
-    pub fn new(depth: usize) -> Self {
+    pub fn new(depth: usize, binding: Option<Binding>) -> Self {
         Self {
             state: Mutex::default(),
             ready: Condvar::new(),
             depth,
+            binding,
         }
+    }
+
+    pub fn binding(&self) -> Result<&Binding> {
+        self.binding.as_ref().ok_or(Status::InvalidState as i32)
+    }
+
+    pub fn detach(&self) -> Result<()> {
+        if let Some(b) = &self.binding {
+            b.detach()?;
+        }
+        Ok(())
     }
 
     pub fn stop(&self, code: i32) {
@@ -58,8 +71,14 @@ impl Cq {
 
     pub fn publish(&self, batch: impl Iterator<Item = Wc>) {
         let mut state = self.state.lock().unwrap();
+        let before = state.pending.len();
         state.pending.extend(batch);
         debug_assert!(state.pending.len() <= self.depth);
+        if state.pending.len() != before
+            && let Some(b) = &self.binding
+        {
+            b.fire();
+        }
         drop(state);
         self.ready.notify_all();
     }

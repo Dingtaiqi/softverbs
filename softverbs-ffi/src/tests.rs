@@ -251,3 +251,91 @@ fn private_transports_slide_and_isolate_snapshots() {
         }
     }
 }
+
+#[test]
+fn completion_events_are_owned_one_shot_and_independent_of_wc_poll() {
+    let c = session::open(None).unwrap();
+    let other = session::open(None).unwrap();
+    let (mut channel, mut tx, mut rx, mut qp, mut local, mut remote) = (0, 0, 0, 0, 0, 0);
+    // SAFETY: descriptors and outputs are distinct live stack objects.
+    unsafe {
+        assert_eq!(sv_create_comp_channel(c, &mut channel), 0);
+        assert_eq!(sv_create_cq_ex(other, 2, channel, 77, &mut tx), HANDLE);
+        assert_eq!(tx, 0);
+        assert_eq!(sv_create_cq_ex(c, 8, channel, 77, &mut tx), 0);
+        assert_eq!(sv_create_cq_ex(c, 8, channel, 88, &mut rx), 0);
+        assert_eq!(sv_create_qp(c, tx, rx, &mut qp), 0);
+        assert_eq!(sv_destroy_comp_channel(c, channel), 3);
+        assert_eq!(sv_reg_mr(c, 8, 1, &mut local), 0);
+        assert_eq!(sv_reg_remote_mr(c, 8, 15, &mut remote), 0);
+        assert_eq!(sv_req_notify_cq(c, rx), 0);
+        assert_eq!(sv_req_notify_cq(c, tx), 0);
+        let wr = Wr {
+            wr_id: 11,
+            local_mr: local,
+            remote_mr: remote,
+            len: 8,
+            opcode: 1,
+            ..Wr::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(sv_post_recv(c, qp, &Wr { opcode: 2, ..wr }), 0);
+            assert_eq!(sv_post_send(c, qp, &wr), 0);
+        }
+        for cq in [tx, rx] {
+            for _ in 0..2 {
+                assert_eq!(sv_wait_cq(c, cq, 0, &mut Wc::default()), 0);
+            }
+        }
+        assert_eq!(sv_destroy_qp(c, qp), 0);
+        assert_eq!(sv_destroy_cq(c, tx), 3);
+        assert_eq!(sv_ack_cq_events(c, tx, 1), ARG);
+        let mut which = 0;
+        let mut cookie = 0;
+        for (id, k) in [(tx, 77), (rx, 88)] {
+            assert_eq!(sv_get_cq_event(c, channel, 0, &mut which, &mut cookie), 0);
+            assert_eq!((which, cookie), (id, k));
+            assert_eq!(sv_destroy_cq(c, id), 3);
+            assert_eq!(sv_ack_cq_events(c, id, 2), ARG);
+            assert_eq!(sv_ack_cq_events(c, id, 1), 0);
+            assert_eq!(sv_destroy_cq(c, id), 0);
+        }
+        assert_eq!(
+            sv_get_cq_event(c, channel, 0, &mut which, &mut cookie),
+            TIMEOUT
+        );
+        assert_eq!((which, cookie), (rx, 88));
+        assert_eq!(sv_destroy_comp_channel(c, channel), 0);
+        assert_eq!(sv_close(c), 0);
+        assert_eq!(sv_close(other), 0);
+    }
+}
+
+#[test]
+fn close_channel_and_retire_session_wake_all_event_consumers() {
+    for reason in [HANDLE, PANIC, 0] {
+        let ctx = session::open(None).unwrap();
+        let channel = session::with(ctx, |_, resources| resources.create_channel()).unwrap();
+        let observer = session::channel(ctx, channel).unwrap();
+        thread::scope(|scope| {
+            let threads = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| observer.get(2500)));
+            match reason {
+                HANDLE => assert_eq!(sv_destroy_comp_channel(ctx, channel), 0),
+                PANIC => assert_eq!(
+                    api(|| session::with(ctx, |_, _| panic!("early shutdown"))),
+                    PANIC
+                ),
+                _ => assert_eq!(sv_close(ctx), 0),
+            }
+            for t in threads {
+                assert_eq!(
+                    t.join().unwrap(),
+                    Err(if reason == PANIC { PANIC } else { HANDLE })
+                );
+            }
+        });
+        if reason != 0 {
+            assert_eq!(sv_close(ctx), 0);
+        }
+    }
+}

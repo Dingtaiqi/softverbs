@@ -3,6 +3,7 @@
 //! enums, references, fat pointers or addresses of heap objects as handles.
 #![deny(unsafe_op_in_unsafe_fn)]
 mod cq;
+mod events;
 mod metrics;
 mod session;
 #[cfg(test)]
@@ -299,6 +300,73 @@ unsafe extern "C" fn sv_mr_read(ctx: Id, mr: Id, offset: u64, data: *mut c_void,
 unsafe extern "C" fn sv_create_cq(ctx: Id, depth: u32, out: *mut Id) -> i32 {
     // SAFETY: caller provides one writable handle.
     api(|| unsafe { output(out, || session::with(ctx, |s, cqs| s.create_cq(cqs, depth))) })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sv_create_comp_channel(ctx: Id, out: *mut Id) -> i32 {
+    // SAFETY: one writable handle slot.
+    api(|| unsafe {
+        output(out, || {
+            session::with(ctx, |_, resources| resources.create_channel())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn sv_destroy_comp_channel(ctx: Id, channel: Id) -> i32 {
+    api(|| session::with(ctx, |_, resources| resources.destroy_channel(channel)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sv_create_cq_ex(
+    ctx: Id,
+    depth: u32,
+    channel: Id,
+    cookie: u64,
+    out: *mut Id,
+) -> i32 {
+    // SAFETY: one writable handle slot. The cookie is never dereferenced.
+    api(|| unsafe {
+        output(out, || {
+            session::with(ctx, |s, r| {
+                s.create_cq_ex(r, depth, Some((channel, cookie)))
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn sv_req_notify_cq(ctx: Id, cq: Id) -> i32 {
+    api(|| session::cq(ctx, cq)?.binding()?.arm())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sv_get_cq_event(
+    ctx: Id,
+    channel: Id,
+    timeout_ms: u32,
+    cq: *mut Id,
+    cookie: *mut u64,
+) -> i32 {
+    api(|| {
+        check(cq, 1)?;
+        check(cookie, 1)?;
+        if cq == cookie {
+            return Err(ARG);
+        }
+        let (id, user) = session::channel(ctx, channel)?.get(timeout_ms)?;
+        // SAFETY: two separate caller-owned output slots, written on success.
+        unsafe {
+            cq.write(id);
+            cookie.write(user);
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn sv_ack_cq_events(ctx: Id, cq: Id, count: u32) -> i32 {
+    api(|| session::cq(ctx, cq)?.binding()?.ack(count))
 }
 
 #[unsafe(no_mangle)]

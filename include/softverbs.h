@@ -17,6 +17,7 @@ typedef uint64_t sv_context;
 typedef uint64_t sv_mr;
 typedef uint64_t sv_cq;
 typedef uint64_t sv_qp;
+typedef uint64_t sv_comp_channel;
 
 #define SV_ABI_VERSION UINT32_C(1)
 #define SV_MAX_BATCH 64
@@ -134,6 +135,27 @@ int32_t sv_mr_read(sv_context ctx, sv_mr mr, uint64_t offset, void *data, uint32
 
 int32_t sv_create_cq(sv_context ctx, uint32_t depth, sv_cq *out);
 int32_t sv_destroy_cq(sv_context ctx, sv_cq cq);
+
+/* A CQ created with sv_create_cq_ex subscribes to one channel. Arm before
+ * polling the CQ. The next publication produces exactly one event, even for
+ * a batch. Arming an already armed CQ is idempotent. Existing WCs do not
+ * fire retroactively. An event does not consume a WC, and polling does not
+ * consume an event. Re-arm after each event before draining the CQ.
+ *
+ * Both outputs of get are required. Timeout 0 polls, UINT32_MAX waits
+ * indefinitely. Acknowledge only delivered events, on their originating CQ.
+ * Pending and unacknowledged events prevent CQ destruction. A channel must
+ * have no attached CQs before destruction. Channel destruction or sv_close
+ * wakes waiters. Shutdown via sv_close discards all events. At most 4096
+ * armed plus queued events per channel, or sv_req_notify_cq returns QUEUE_FULL. */
+int32_t sv_create_comp_channel(sv_context ctx, sv_comp_channel *out);
+int32_t sv_destroy_comp_channel(sv_context ctx, sv_comp_channel channel);
+int32_t sv_create_cq_ex(sv_context ctx, uint32_t depth, sv_comp_channel channel,
+                        uint64_t cookie, sv_cq *out);
+int32_t sv_req_notify_cq(sv_context ctx, sv_cq cq);
+int32_t sv_get_cq_event(sv_context ctx, sv_comp_channel channel, uint32_t timeout_ms,
+                        sv_cq *out_cq, uint64_t *out_cookie);
+int32_t sv_ack_cq_events(sv_context ctx, sv_cq cq, uint32_t count);
 int32_t sv_create_qp(sv_context ctx, sv_cq send_cq, sv_cq recv_cq, sv_qp *out);
 int32_t sv_destroy_qp(sv_context ctx, sv_qp qp);
 

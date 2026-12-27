@@ -16,10 +16,48 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-type Cqs = HashMap<Id, Arc<Cq>>;
+use crate::events::Channel;
+
+#[derive(Default)]
+pub(crate) struct Resources {
+    cqs: Mutex<HashMap<Id, Arc<Cq>>>,
+    channels: Mutex<HashMap<Id, Arc<Channel>>>,
+}
+
+impl Resources {
+    pub fn create_channel(&self) -> Result<Id> {
+        let mut channels = self.channels.lock().unwrap();
+        if channels.len() >= 2 * MAX_QPS {
+            return Err(Status::QueueFull as i32);
+        }
+        let id = next_id()?;
+        channels.insert(id, Arc::default());
+        Ok(id)
+    }
+
+    pub fn destroy_channel(&self, id: Id) -> Result<()> {
+        let mut channels = self.channels.lock().unwrap();
+        channels.get(&id).ok_or(HANDLE)?.destroy()?;
+        channels.remove(&id);
+        Ok(())
+    }
+
+    fn channel(&self, id: Id) -> Result<Arc<Channel>> {
+        self.channels
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or(HANDLE)
+    }
+}
+pub fn channel(ctx: Id, id: Id) -> Result<Arc<Channel>> {
+    context(ctx)?.resources.channel(id)
+}
+
 struct Context {
     session: Mutex<Option<Session>>,
-    cqs: Mutex<Cqs>,
+    resources: Resources,
 }
 static CONTEXTS: LazyLock<Mutex<HashMap<Id, Arc<Context>>>> = LazyLock::new(Mutex::default);
 
@@ -29,6 +67,7 @@ fn context(id: Id) -> Result<Arc<Context>> {
 
 pub fn cq(ctx: Id, id: Id) -> Result<Arc<Cq>> {
     context(ctx)?
+        .resources
         .cqs
         .lock()
         .unwrap()
@@ -39,7 +78,22 @@ pub fn cq(ctx: Id, id: Id) -> Result<Arc<Cq>> {
 
 impl Context {
     fn retire(&self, reason: i32) {
-        for (_, cq) in self.cqs.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+        for (_, channel) in self
+            .resources
+            .channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            channel.stop(reason);
+        }
+        for (_, cq) in self
+            .resources
+            .cqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
             cq.stop(reason);
         }
     }
@@ -65,7 +119,7 @@ pub fn connect(params: &Params) -> Result<Id> {
         id,
         Arc::new(Context {
             session: Mutex::new(Some(session)),
-            cqs: Mutex::default(),
+            resources: Resources::default(),
         }),
     );
     Ok(id)
@@ -87,11 +141,11 @@ pub fn close(id: Id) -> Result<()> {
     Ok(())
 }
 
-pub fn with<T>(id: Id, call: impl FnOnce(&mut Session, &Mutex<Cqs>) -> Result<T>) -> Result<T> {
+pub fn with<T>(id: Id, call: impl FnOnce(&mut Session, &Resources) -> Result<T>) -> Result<T> {
     let ctx = context(id)?;
     let mut guard = ctx.session.lock().unwrap();
     let session = guard.as_mut().ok_or(HANDLE)?;
-    let result = catch(|| call(session, &ctx.cqs));
+    let result = catch(|| call(session, &ctx.resources));
     if let Err(code @ (IO | PANIC)) = result {
         // An indeterminate transaction must never be retried in this session.
         ctx.retire(code);
@@ -180,21 +234,32 @@ impl Session {
         self.memory.gather(&[sg]).map_err(|e| e as i32)
     }
 
-    pub fn create_cq(&self, cqs: &Mutex<Cqs>, depth: u32) -> Result<Id> {
+    pub fn create_cq(&self, resources: &Resources, depth: u32) -> Result<Id> {
+        self.create_cq_ex(resources, depth, None)
+    }
+    pub fn create_cq_ex(
+        &self,
+        resources: &Resources,
+        depth: u32,
+        subscription: Option<(Id, u64)>,
+    ) -> Result<Id> {
         if !(1..=4096).contains(&depth) {
             return Err(ARG);
         }
-        let mut cqs = cqs.lock().unwrap();
+        let mut cqs = resources.cqs.lock().unwrap();
         if cqs.len() >= 2 * MAX_QPS {
             return Err(Status::QueueFull as i32);
         }
         let id = next_id()?;
-        cqs.insert(id, Arc::new(Cq::new(depth as usize)));
+        let binding = subscription
+            .map(|(ch, cookie)| resources.channel(ch)?.subscribe(id, cookie))
+            .transpose()?;
+        cqs.insert(id, Arc::new(Cq::new(depth as usize, binding)));
         Ok(id)
     }
 
-    pub fn destroy_cq(&self, cqs: &Mutex<Cqs>, id: Id) -> Result<()> {
-        let mut cqs = cqs.lock().unwrap();
+    pub fn destroy_cq(&self, resources: &Resources, id: Id) -> Result<()> {
+        let mut cqs = resources.cqs.lock().unwrap();
         let cq = cqs.get(&id).ok_or(HANDLE)?;
         if self
             .qps
@@ -203,14 +268,15 @@ impl Session {
         {
             return Err(Status::InvalidState as i32);
         }
+        cq.detach()?;
         cq.stop(HANDLE);
         cqs.remove(&id);
         Ok(())
     }
 
-    pub fn create_qp(&mut self, cqs: &Mutex<Cqs>, tx: Id, rx: Id) -> Result<Id> {
+    pub fn create_qp(&mut self, resources: &Resources, tx: Id, rx: Id) -> Result<Id> {
         let (tx, rx) = {
-            let cqs = cqs.lock().unwrap();
+            let cqs = resources.cqs.lock().unwrap();
             (
                 cqs.get(&tx).ok_or(HANDLE)?.clone(),
                 cqs.get(&rx).ok_or(HANDLE)?.clone(),
