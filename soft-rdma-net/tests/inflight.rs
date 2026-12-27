@@ -61,7 +61,7 @@ impl Transport for Reverse {
         let base = if self.responder { 1 } else { 4 };
         assert_eq!(
             u64::from_be_bytes(p[20..28].try_into().unwrap()),
-            base + 64 * i as u64
+            base + 4096 * i as u64
         );
         if !self.responder {
             assert_eq!(p[40], if i.is_multiple_of(2) { 15 } else { 14 });
@@ -202,7 +202,10 @@ fn queued_wr_errors_are_local_and_ordered_amid_large_fragmented_messages() -> io
             WorkRequest { lkey: 0, ..wr },
             wr,
             WorkRequest { rkey: 0, ..wr },
-            WorkRequest { len: 65537, ..wr },
+            WorkRequest {
+                len: 4_194_305,
+                ..wr
+            },
             WorkRequest {
                 opcode: RdmaRead,
                 local_offset: 65536,

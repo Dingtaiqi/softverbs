@@ -5,9 +5,12 @@ use super::*;
 use std::collections::VecDeque;
 
 // Independent request/reply pairs reserve a disjoint PSN range in each
-// direction. This leaves room for 55 fragments plus bounded padding and
-// prevents a short error reply from changing later messages' start PSNs.
-const STRIDE: u64 = 64;
+// direction. A 4 MiB transfer with its header needs at most 3496
+// fragments. Short errors and late replies never shift later messages.
+const STRIDE: u64 = 4096;
+// A replacement will follow in this slot. Its new start PSN, not just
+// its repeating ring index, identifies the next message.
+const MORE: u8 = 0x80;
 const _: () = assert!((MAX_INFLIGHT_BYTES + 21).div_ceil(CHUNK) <= STRIDE as usize);
 const HEADER: usize = 40;
 const CHUNK: usize = 1200;
@@ -21,6 +24,7 @@ pub(super) struct Frame {
     pub reply: bool,
     pub ack: bool,
     pub width: u8,
+    pub more: bool,
     pub index: u8,
     pub epoch: u64,
     pub qp: u32,
@@ -43,8 +47,9 @@ impl Frame {
             || &p[..4] != b"SRD2"
             || p[4] > 1
             || p[5] > 1
-            || p[6] as usize > MAX_INFLIGHT
-            || p[7] >= p[6].max(1)
+            || (p[6] & !MORE) as usize > MAX_INFLIGHT
+            || p[6] == MORE
+            || p[7] >= (p[6] & !MORE).max(1)
         {
             return None;
         }
@@ -55,7 +60,8 @@ impl Frame {
         let f = Self {
             reply: p[4] != 0,
             ack: p[5] != 0,
-            width: p[6],
+            width: p[6] & !MORE,
+            more: p[6] & MORE != 0,
             index: p[7],
             epoch: u64::from_be_bytes(p[8..16].try_into().unwrap()),
             qp: word(16),
@@ -113,7 +119,7 @@ impl Frame {
         p[..4].copy_from_slice(b"SRD2");
         p[4] = self.reply as u8;
         p[5] = self.ack as u8;
-        p[6] = self.width;
+        p[6] = self.width | if self.more { MORE } else { 0 };
         p[7] = self.index;
         p[8..16].copy_from_slice(&self.epoch.to_be_bytes());
         p[16..20].copy_from_slice(&self.qp.to_be_bytes());
@@ -233,33 +239,76 @@ impl Flight {
 }
 
 struct Message {
+    seq: u64,
     wire: Lane,
     sent: Instant,
     ready: Option<Vec<u8>>,
 }
 
 struct Inflight {
+    // Oldest gap timer. A long-running stream has no whole-stream deadline.
     since: Instant,
     tx_first: u64,
     rx_first: u64,
-    ordered: usize,
+    ordered: u64,
+    reserved: u64,
     messages: Vec<Message>,
+    queued: std::vec::IntoIter<client::Prepared>,
 }
 
 impl Inflight {
     fn done(&self) -> bool {
-        self.ordered == self.messages.len()
+        self.ordered == self.reserved
     }
-    fn matches(&self, f: Frame) -> bool {
-        self.messages.len() == f.width as usize
-            && f.start
-                == (if f.ack { self.tx_first } else { self.rx_first }) + u64::from(f.index) * STRIDE
+
+    fn init(&mut self, seq: u64) {
+        let width = self.messages.len() as u64;
+        let index = (seq % width) as usize;
+        // The checked reservation covers both directions and this offset.
+        let offset = seq * STRIDE;
+        self.messages[index] = Message {
+            seq,
+            wire: Lane {
+                width: width as u8,
+                index: index as u8,
+                tx_psn: self.tx_first + offset,
+                rx_psn: self.rx_first + offset,
+                ..Lane::default()
+            },
+            sent: Instant::now(),
+            ready: None,
+        };
+    }
+
+    fn issue_one(
+        &mut self,
+        epoch: u64,
+        qp: u32,
+        seq: u64,
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
+        let width = self.messages.len();
+        let index = (seq % width as u64) as usize;
+        let bytes = self.queued.next().ok_or(ErrorKind::InvalidData)?.encode();
+        if seq >= width as u64 {
+            self.init(seq);
+            stats.credit_refills += 1;
+        }
+        let m = &mut self.messages[index];
+        m.wire.more = self.queued.len() >= width;
+        m.sent = Instant::now();
+        m.wire.start(epoch, qp, false, bytes, io, stats)?;
+        stats.inflight_requests += 1;
+        stats.peak_inflight = stats.peak_inflight.max(index + 1);
+        Ok(())
     }
 }
 
 #[derive(Default)]
 pub(super) struct Lane {
     width: u8,
+    more: bool,
     index: u8,
     // Only a QP's root lane owns a window. Its message slots reuse the
     // fragment engine and never allocate a second window or another QP.
@@ -295,6 +344,7 @@ impl Lane {
             .map(|index| {
                 let offset = u64::from(index) * STRIDE;
                 Message {
+                    seq: index as u64,
                     wire: Lane {
                         width,
                         index,
@@ -316,7 +366,9 @@ impl Lane {
             tx_first,
             rx_first,
             ordered: 0,
+            reserved: u64::from(width),
             messages,
+            queued: Vec::new().into_iter(),
         })))
     }
     /// Issue one first transmission per message before the receive loop runs.
@@ -324,19 +376,37 @@ impl Lane {
         &mut self,
         epoch: u64,
         qp: u32,
-        records: Vec<Vec<u8>>,
+        records: Vec<client::Prepared>,
+        depth: usize,
         io: &mut dyn Transport,
         stats: &mut Stats,
     ) -> io::Result<()> {
-        let width = u8::try_from(records.len()).map_err(|_| ErrorKind::InvalidInput)?;
-        let w = self.reserve(width)?;
-        for (i, (m, bytes)) in w.messages.iter_mut().zip(records).enumerate() {
-            m.sent = Instant::now();
-            m.wire.start(epoch, qp, false, bytes, io, stats)?;
-            stats.inflight_requests += 1;
-            stats.peak_inflight = stats.peak_inflight.max(i + 1);
+        let width = depth.min(records.len());
+        let w = self.reserve(u8::try_from(width).map_err(|_| ErrorKind::InvalidInput)?)?;
+        w.queued = records.into_iter();
+        for seq in 0..width {
+            w.issue_one(epoch, qp, seq as u64, io, stats)?;
         }
         stats.inflight_windows += 1;
+        Ok(())
+    }
+
+    /// Recycle only the slot whose ordered result was returned. Younger
+    /// messages keep their original ACK state, deadlines and reply images.
+    pub fn refill(
+        &mut self,
+        epoch: u64,
+        qp: u32,
+        index: usize,
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
+        let w = self.inflight.as_mut().ok_or(ErrorKind::InvalidData)?;
+        let m = &w.messages[index];
+        if m.wire.more {
+            let seq = m.seq + w.messages.len() as u64;
+            w.issue_one(epoch, qp, seq, io, stats)?;
+        }
         Ok(())
     }
 
@@ -366,15 +436,58 @@ impl Lane {
             f.ack_all(io, stats)?;
             return Ok(());
         }
-        let Some(w) = self.inflight.as_mut().filter(|w| w.matches(f)) else {
+        let Some(w) = self.inflight.as_mut() else {
             return Ok(());
         };
-        let m = &mut w.messages[f.index as usize];
+        let width = w.messages.len() as u64;
+        if u64::from(f.width) != width {
+            return Ok(());
+        }
+        let origin = if f.ack { w.tx_first } else { w.rx_first };
+        let Some(offset) = f.start.checked_sub(origin) else {
+            return Ok(());
+        };
+        let seq = offset / STRIDE;
+        if !offset.is_multiple_of(STRIDE) || seq >= w.reserved || seq % width != u64::from(f.index)
+        {
+            return Ok(());
+        }
+        let index = f.index as usize;
+        let prev = w.messages[index].seq;
+        if seq < prev {
+            if !f.ack {
+                stats.duplicates += 1;
+                f.ack_all(io, stats)?;
+            }
+            return Ok(());
+        }
+        if seq > prev {
+            // A matching newer request is an implicit ACK for that one
+            // cached reply. A different slot cannot evict the cache.
+            if f.ack
+                || f.reply
+                || !w.messages[index].wire.more
+                || prev >= w.ordered
+                || seq != prev + width
+                || f.i >= WINDOW
+            {
+                return Ok(());
+            }
+            w.init(seq);
+            stats.credit_refills += 1;
+        }
+        let m = &mut w.messages[index];
+        if !f.ack && !f.reply && m.wire.rx.is_empty() && m.ready.is_none() && seq >= w.ordered {
+            m.wire.more = f.more;
+        }
+        if m.wire.more != f.more {
+            return Ok(());
+        }
         if let Some(bytes) = m.wire.accept(f, payload, io, stats)? {
-            if f.index as usize != w.ordered {
+            if seq != w.ordered {
                 stats.reordered_messages += 1;
-                // A completed request blocked behind a gap has no reply
-                // yet. Stop its retry timer while repairing the missing WR.
+                // While a prior gap is repaired the peer can stop retrying
+                // this complete request. Its ordered reply will follow.
                 if !f.reply {
                     f.ack_all(io, stats)?;
                 }
@@ -384,15 +497,38 @@ impl Lane {
         Ok(())
     }
 
-    /// Only retire a contiguous prefix. This is the sole route to execution
-    /// on the responder and to ordered result scatter on the requester.
-    pub fn next_ready(&mut self) -> Option<(usize, Instant, Vec<u8>)> {
-        let w = self.inflight.as_mut()?;
-        let i = w.ordered;
-        let m = w.messages.get_mut(i)?;
-        let data = m.ready.take()?;
+    /// Only the ordered prefix may enter the verbs engine or become visible
+    /// to the caller. A MORE bit reserves precisely one further message.
+    pub fn next_ready(&mut self) -> io::Result<Option<(usize, Instant, Vec<u8>)>> {
+        let Some(w) = self.inflight.as_mut().filter(|w| !w.done()) else {
+            return Ok(None);
+        };
+        let width = w.messages.len() as u64;
+        let i = (w.ordered % width) as usize;
+        let m = &mut w.messages[i];
+        let Some(data) = m.ready.take() else {
+            return Ok(None);
+        };
+        if m.seq != w.ordered {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if m.wire.more {
+            if w.reserved != w.ordered + width {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            self.rx_psn = self
+                .rx_psn
+                .checked_add(STRIDE)
+                .ok_or(ErrorKind::InvalidData)?;
+            self.tx_psn = self
+                .tx_psn
+                .checked_add(STRIDE)
+                .ok_or(ErrorKind::InvalidData)?;
+            w.reserved += 1;
+        }
         w.ordered += 1;
-        Some((i, m.sent, data))
+        w.since = Instant::now();
+        Ok(Some((i, m.sent, data)))
     }
     pub fn reply(
         &mut self,
@@ -445,6 +581,7 @@ impl Lane {
             epoch,
             qp,
             width: self.width,
+            more: self.more,
             index: self.index,
             start: self.tx_psn,
             len,
@@ -473,8 +610,7 @@ impl Lane {
     ) -> io::Result<()> {
         if let Some(w) = self.inflight.as_mut() {
             let now = Instant::now();
-            // The entire window has one absolute deadline, including slots
-            // that have received no fragments because a request was lost.
+            // Every gap has a deadline, even if its entire request was lost.
             if !w.done() && now.duration_since(w.since) >= OP_TIMEOUT {
                 return Err(ErrorKind::TimedOut.into());
             }
@@ -602,6 +738,7 @@ mod tests {
     fn packet() -> Frame {
         Frame {
             width: 0,
+            more: false,
             index: 0,
             epoch: 7,
             qp: 2,
@@ -726,6 +863,7 @@ mod boundary_tests {
     fn frame() -> Frame {
         Frame {
             width: 0,
+            more: false,
             index: 0,
             epoch: 1,
             qp: 1,
@@ -752,6 +890,7 @@ mod boundary_tests {
             },
             Frame {
                 width: 0,
+                more: false,
                 index: 1,
                 ..frame()
             },
@@ -792,7 +931,7 @@ mod boundary_tests {
         };
         lane.accept_inflight(tail, &[4], &mut io, &mut stats)
             .unwrap();
-        assert!(lane.next_ready().is_none());
+        assert!(lane.next_ready().unwrap().is_none());
         let next = Frame {
             start: 2 * STRIDE,
             ..frame()
@@ -816,7 +955,7 @@ mod boundary_tests {
             },
         ] {
             lane.accept_inflight(f, &[5], &mut io, &mut stats).unwrap();
-            assert!(lane.next_ready().is_none());
+            assert!(lane.next_ready().unwrap().is_none());
         }
         assert_eq!(stats.inflight_windows, 1);
         let w = lane.inflight.as_mut().unwrap();

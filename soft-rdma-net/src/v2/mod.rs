@@ -22,10 +22,10 @@ use std::{
 pub use transport::Stream;
 use wire::{Frame, Lane};
 
-/// Independent, ordered SRD2 messages on one QP. Larger transfers remain
-/// available through submit and post_send_batch.
+/// Maximum simultaneously outstanding independent messages per QP.
 pub const MAX_INFLIGHT: usize = 32;
-pub const MAX_INFLIGHT_BYTES: usize = 65536;
+/// The independent and ordinary data verbs have the same payload limit.
+pub const MAX_INFLIGHT_BYTES: usize = MAX_TRANSFER;
 
 const HEART: u32 = u32::MAX;
 const BEAT: Duration = Duration::from_millis(250);
@@ -54,6 +54,8 @@ pub struct Stats {
     pub peak_inflight: usize,
     /// Server-side high-water mark of independently unacknowledged replies.
     pub peak_unacked_replies: usize,
+    /// Replacements issued after initial fill without draining the QP.
+    pub credit_refills: u64,
     /// Complete messages held behind an earlier hole in this direction.
     pub reordered_messages: u64,
     /// Immediate resends of cached replies in response to duplicate requests.

@@ -1,4 +1,5 @@
 use super::{protocol::*, *};
+use soft_rdma_core::verbs::ReadSnapshot;
 use std::{
     sync::{
         Arc, Mutex,
@@ -14,7 +15,7 @@ use std::{
 type Answer = SyncSender<(Instant, Vec<u8>)>;
 enum Requests {
     One(Vec<u8>),
-    Independent(Vec<Vec<u8>>),
+    Independent(Vec<Prepared>, usize),
 }
 const INDEPENDENT: u8 = u8::MAX; // local pending marker, never sent on the wire
 struct Job {
@@ -86,8 +87,8 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
                     lane.start(epoch, j.qp, false, bytes, &mut io, &mut stats)?;
                     (opcode, remove)
                 }
-                Requests::Independent(records) => {
-                    lane.issue(epoch, j.qp, records, &mut io, &mut stats)?;
+                Requests::Independent(records, depth) => {
+                    lane.issue(epoch, j.qp, records, depth, &mut io, &mut stats)?;
                     (INDEPENDENT, 0)
                 }
             };
@@ -122,16 +123,19 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
         if f.width != 0 {
             lane.accept_inflight(f, body, &mut io, &mut stats)?;
             last = Instant::now();
-            while let Some((_, sent, bytes)) = lane.next_ready() {
+            while let Some((index, sent, bytes)) = lane.next_ready()? {
                 let j = pending
-                    .get(&f.qp)
+                    .get_mut(&f.qp)
                     .filter(|j| j.opcode == INDEPENDENT)
                     .ok_or(ErrorKind::InvalidData)?;
                 if bytes[0] == 0 {
                     stats.operations += 1;
                 }
+                // Spend this credit before handing off the completion. No
+                // dependency on later replies or a caller-side resubmit.
+                j.sent = Instant::now();
+                lane.refill(epoch, f.qp, index, &mut io, &mut stats)?;
                 if let Some(answer) = &j.answer {
-                    // The channel is sized for the entire bounded window.
                     let _ = answer.send((sent, bytes));
                 }
             }
@@ -435,7 +439,7 @@ impl Queue {
 
     /// Send up to 32 independent messages on one QP. Each request uses its
     /// own ordered response, retry state and timing. Inputs are gathered
-    /// before sending. Every transmitted WR is limited to 64 KiB and one SGE.
+    /// before sending. Each WR can transfer up to 4 MiB from one SGE.
     /// On a transport error an ordered prefix may have already executed or
     /// been scattered. Discard that session and reconcile with the peer.
     pub fn post_send_inflight(
@@ -444,6 +448,24 @@ impl Queue {
         wrs: &[WorkRequest],
     ) -> io::Result<Vec<TimedCompletion>> {
         if wrs.len() > MAX_INFLIGHT {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.post_send_sliding(memory, wrs, MAX_INFLIGHT)
+    }
+
+    /// Slide a 1..=32-message credit window over an arbitrary ordered list.
+    /// Local errors consume no credit. Readable inputs are snapshotted at
+    /// submission. Up to depth payloads are materialized for transmission.
+    /// Each contiguous completed reply frees its own slot immediately.
+    /// Result buffers are scattered in issue order. As with submit, failure
+    /// invalidates the session and may leave a completed prefix visible.
+    pub fn post_send_sliding(
+        &mut self,
+        memory: &mut Registry,
+        wrs: &[WorkRequest],
+        depth: usize,
+    ) -> io::Result<Vec<TimedCompletion>> {
+        if !(1..=MAX_INFLIGHT).contains(&depth) {
             return Err(ErrorKind::InvalidInput.into());
         }
         if self.closed || self.client.is_closed() {
@@ -458,11 +480,7 @@ impl Queue {
                 offset: wr.local_offset,
                 len: wr.len,
             };
-            let result = if wr.len as usize > MAX_INFLIGHT_BYTES {
-                Err(Status::LocalLengthErr)
-            } else {
-                encode(memory, wr, &[sg])
-            };
+            let result = Prepared::new(memory, wr, sg);
             let status = match result {
                 Ok(p) => {
                     records.push(p);
@@ -477,9 +495,11 @@ impl Queue {
             });
         }
         if !records.is_empty() {
-            let rx = self
-                .client
-                .enqueue(self.id, Requests::Independent(records), slots.len())?;
+            let rx = self.client.enqueue(
+                self.id,
+                Requests::Independent(records, depth),
+                slots.len().min(depth),
+            )?;
             for (i, sg) in slots {
                 let (sent, reply) = self.client.next(&rx)?;
                 let wr = wrs[i];
@@ -566,6 +586,33 @@ impl Queue {
     }
 }
 
+pub(super) struct Prepared {
+    wr: WorkRequest,
+    input: Option<ReadSnapshot>,
+}
+
+impl Prepared {
+    fn new(memory: &Registry, wr: WorkRequest, sg: Sge) -> std::result::Result<Self, Status> {
+        if wr.opcode == Opcode::Recv {
+            return Err(Status::BadOpcode);
+        }
+        let input = if wr.opcode.returns_data() {
+            memory.validate(&[sg], wr.opcode)?;
+            None
+        } else {
+            Some(memory.snapshot(sg)?)
+        };
+        Ok(Self { wr, input })
+    }
+    pub(super) fn encode(self) -> Vec<u8> {
+        let mut p = encode_header(self.wr);
+        if let Some(input) = self.input {
+            p.extend_from_slice(input.as_ref());
+        }
+        p
+    }
+}
+
 fn encode(memory: &Registry, wr: WorkRequest, sg: &[Sge]) -> std::result::Result<Vec<u8>, Status> {
     if wr.opcode == Opcode::Recv {
         return Err(Status::BadOpcode);
@@ -574,7 +621,21 @@ fn encode(memory: &Registry, wr: WorkRequest, sg: &[Sge]) -> std::result::Result
     if len != wr.len as usize {
         return Err(Status::LocalLengthErr);
     }
-    let mut p = Vec::with_capacity(37 + if wr.opcode.returns_data() { 0 } else { len });
+    let mut p = encode_header(wr);
+    if !wr.opcode.returns_data() {
+        p.extend_from_slice(&memory.gather(sg)?);
+    }
+    Ok(p)
+}
+
+fn encode_header(wr: WorkRequest) -> Vec<u8> {
+    let mut p = Vec::with_capacity(
+        37 + if wr.opcode.returns_data() {
+            0
+        } else {
+            wr.len as usize
+        },
+    );
     p.push(wr.opcode as u8);
     p.extend_from_slice(&wr.rkey.to_be_bytes());
     p.extend_from_slice(&wr.remote_offset.to_be_bytes());
@@ -583,10 +644,8 @@ fn encode(memory: &Registry, wr: WorkRequest, sg: &[Sge]) -> std::result::Result
     if wr.opcode.is_atomic() {
         p.extend_from_slice(&wr.compare_add.to_be_bytes());
         p.extend_from_slice(&wr.swap.to_be_bytes());
-    } else if !wr.opcode.returns_data() {
-        p.extend_from_slice(&memory.gather(sg)?);
     }
-    Ok(p)
+    p
 }
 
 fn scatter(memory: &mut Registry, wr: WorkRequest, sg: &[Sge], data: &[u8]) -> Result<()> {

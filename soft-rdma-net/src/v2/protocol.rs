@@ -291,7 +291,7 @@ pub fn serve(mut io: impl Transport, access: Access) -> io::Result<Stats> {
         if f.width != 0 {
             lane.accept_inflight(f, body, &mut io, &mut server.stats)?;
             last = Instant::now();
-            while let Some((index, _, p)) = server.lanes.get_mut(&f.qp).unwrap().next_ready() {
+            while let Some((index, _, p)) = server.lanes.get_mut(&f.qp).unwrap().next_ready()? {
                 if closing {
                     return Err(ErrorKind::InvalidData.into());
                 }
