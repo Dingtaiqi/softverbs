@@ -358,3 +358,79 @@ impl Peer {
         check(!self.child.wait()?.success(), "peer did not exit abruptly")
     }
 }
+
+#[cfg(windows)]
+fn session_cpu(child: &Child) -> io::Result<[u64; 2]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE},
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let measure = |process: HANDLE| -> io::Result<u64> {
+        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: both process handles are live during sampling. Each pointer
+        // uniquely addresses an initialized FILETIME until the call returns.
+        if unsafe { GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Ok((ticks(kernel) + ticks(user)) * 100)
+    };
+    // SAFETY: the pseudo-handle denotes this live process.
+    Ok([
+        measure(unsafe { GetCurrentProcess() })?,
+        measure(child.as_raw_handle())?,
+    ])
+}
+#[cfg(target_os = "linux")]
+fn session_cpu(child: &Child) -> io::Result<[u64; 2]> {
+    let measure = |pid: u32| -> io::Result<u64> {
+        let mut sum = 0;
+        for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+            let info = std::fs::read_to_string(task?.path().join("schedstat"))?;
+            sum += info
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or(ErrorKind::InvalidData)?;
+        }
+        Ok(sum)
+    };
+    Ok([measure(std::process::id())?, measure(child.id())?])
+}
+
+pub(crate) fn session_idle(backend: &str, ms: &str) -> io::Result<()> {
+    let ms: u64 = parse(ms)?;
+    check(
+        (1000..=60_000).contains(&ms),
+        "session-idle takes 1000..60000 ms",
+    )?;
+    warm(backend, 1)?;
+    resources::measure(|| {
+        let (peer, c) = Peer::connect(backend, false, None)?;
+        let mut task = Task::create(c.clone(), 64)?;
+        task.mix(4)?;
+        let before = session_cpu(&peer.child)?;
+        let start = Instant::now();
+        thread::sleep(Duration::from_millis(ms));
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        let after = session_cpu(&peer.child)?;
+        let [parent, child] =
+            std::array::from_fn(|i| after[i].saturating_sub(before[i]) as f64 / 1e6);
+        task.mix(4)?;
+        task.close()?;
+        let stats = c.finish()?;
+        check(
+            stats.heartbeats >= 2 && stats.operations == 8,
+            "session failed to stay live",
+        )?;
+        peer.verify(&stats, true)?;
+        println!("backend,wall_ms,requester_cpu_ms,responder_cpu_ms,total_cpu_pct,heartbeats");
+        println!(
+            "{backend},{elapsed:.3},{parent:.3},{child:.3},{:.3},{}",
+            (parent + child) * 100. / elapsed,
+            stats.heartbeats
+        );
+        Ok(())
+    })
+}

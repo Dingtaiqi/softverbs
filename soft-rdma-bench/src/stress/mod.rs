@@ -7,7 +7,7 @@ mod process;
 mod resources;
 use super::{check, status};
 use process::Peer;
-pub(super) use process::worker;
+pub(super) use process::{session_idle, worker};
 use soft_rdma_core::{
     Access, MemoryRegion, Opcode, Status,
     verbs::{MAX_QPS, MAX_TRANSFER},
