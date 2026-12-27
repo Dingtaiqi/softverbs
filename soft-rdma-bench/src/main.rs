@@ -280,9 +280,10 @@ soft-rdma-bench cc-sim [count] [--metrics-json]
 soft-rdma-bench chaos <shm|udp|rio|tcp>
 soft-rdma-bench idle [milliseconds]
 soft-rdma-bench session-idle <shm|udp|rio|tcp> <milliseconds>
-soft-rdma-bench inflight <shm|udp|rio|tcp> <count> <qd> [bytes] [--small-bytes N]
+soft-rdma-bench inflight <shm|udp|rio|tcp> <count> <qd> [bytes] [--small-bytes N [--large-every K]]
     Independent WRs up to 4194304 bytes, QD 1,8,16,32. Optional N alternates sizes
     between successive data operations (each followed by a same-size READ).
+    With --large-every K use the full payload on pairs 0,K,2K,... (default K=2).
     inflight, pipeline, soak and chaos accept --no-cc and --metrics-json.
     --no-cc selects the fixed fragment window at both endpoints.
 soft-rdma-bench pipeline <shm|udp|rio|tcp> <count> <qd> [bytes]

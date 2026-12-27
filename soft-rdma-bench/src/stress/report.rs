@@ -8,6 +8,7 @@ pub(crate) struct Options {
     pub json: bool,
     pub config: Config,
     pub small: Option<usize>,
+    pub large_every: Option<usize>,
 }
 
 impl Options {
@@ -23,9 +24,22 @@ impl Options {
                     check(options.small.is_none(), "duplicate --small-bytes")?;
                     options.small = Some(parse(words.next().ok_or(io::ErrorKind::InvalidInput)?)?);
                 }
+                "--large-every" => {
+                    check(options.large_every.is_none(), "duplicate --large-every")?;
+                    let k = parse(words.next().ok_or(io::ErrorKind::InvalidInput)?)?;
+                    check(
+                        (2..=10_000_000).contains(&k),
+                        "expected --large-every 2..10000000",
+                    )?;
+                    options.large_every = Some(k);
+                }
                 _ => positional.push(word),
             }
         }
+        check(
+            options.large_every.is_none() || options.small.is_some(),
+            "--large-every requires --small-bytes",
+        )?;
         if positional.is_empty() && options.json {
             positional.extend(["inflight", "shm", "4096", "8", "64"]);
         }

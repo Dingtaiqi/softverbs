@@ -19,9 +19,57 @@ fn capacity(bytes: usize) -> usize {
     (DEPTH / 2).min((96 << 20) / (bytes * PAIRS))
 }
 
+impl Case<'_> {
+    fn every(&self) -> usize {
+        self.opts.large_every.unwrap_or(2)
+    }
+    fn pair_len(&self, pair: usize) -> usize {
+        match self.opts.small {
+            Some(small) if !pair.is_multiple_of(self.every()) => small,
+            _ => self.bytes,
+        }
+    }
+}
+
+// Classify before sorting the aggregate latency series. A pair consists of
+// the original operation and its matching READ. Exclude the atomic samples.
+pub(super) fn mix_summary(case: &Case<'_>, samples: &[u64]) -> String {
+    let mut large = Vec::new();
+    let mut small = Vec::new();
+    for (i, cycle) in samples.as_chunks::<WR_PER_CYCLE>().0.iter().enumerate() {
+        for (j, times) in cycle[..PAIRS * 2].as_chunks::<2>().0.iter().enumerate() {
+            let group = if case.pair_len(i * PAIRS + j) == case.bytes {
+                &mut large
+            } else {
+                &mut small
+            };
+            group.extend_from_slice(times);
+        }
+    }
+    let summarize = |group: &mut [u64]| {
+        group.sort_unstable();
+        let n = group.len();
+        let p = |k: usize| {
+            if n == 0 {
+                0.0
+            } else {
+                group[(n * k).div_ceil(1000) - 1] as f64 / 1000.0
+            }
+        };
+        (n / 2, p(990), p(999))
+    };
+    let (lp, l99, l999) = summarize(&mut large);
+    let (sp, s99, s999) = summarize(&mut small);
+    format!(
+        r#","large_every":{},"large_pairs":{lp},"small_pairs":{sp},"large_p99_us":{l99:.3},"large_p99_9_us":{l999:.3},"small_p99_us":{s99:.3},"small_p99_9_us":{s999:.3}"#,
+        case.every()
+    )
+}
+
 struct Buffers {
     source: MemoryRegion,
     stride: usize,
+    layout: Vec<(usize, usize)>,
     data: Vec<u8>,
     poisoned: Vec<u8>,
     reads: Vec<MemoryRegion>,
@@ -61,6 +109,7 @@ impl Buffers {
         Ok(Self {
             source,
             stride,
+            layout: Vec::with_capacity(pairs),
             data: vec![0; src],
             poisoned: vec![0x5a; bytes],
             reads,
@@ -80,15 +129,36 @@ impl Buffers {
         }
         check(memory.allocated() == (0, 0), "live local MR")
     }
-    fn prepare(&mut self, memory: &mut Registry, base: usize, cycles: usize) -> io::Result<()> {
-        let n = (cycles * PAIRS - 1) * self.stride + self.poisoned.len();
+    fn prepare(
+        &mut self,
+        memory: &mut Registry,
+        case: Case<'_>,
+        base: usize,
+        cycles: usize,
+    ) -> io::Result<()> {
+        // Pack short messages contiguously. A short-only submission touches
+        // just cycles * 3 * max(8, small) bytes of the immutable source bank.
+        self.layout.clear();
+        let mut n = 0;
+        for i in 0..cycles * PAIRS {
+            let len = case.pair_len(base * PAIRS + i);
+            self.layout.push((n, len));
+            n += len.max(8);
+        }
+        if n > self.data.len() {
+            // Dense, very wide transfers use overlapping read-only slices.
+            n = 0;
+            for (i, (pos, len)) in self.layout.iter_mut().enumerate() {
+                *pos = i * self.stride;
+                n = n.max(*pos + (*len).max(8));
+            }
+        }
         let mut seed = (base as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
         for byte in &mut self.data[..n] {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             *byte = (seed >> 56) as u8;
         }
-        for i in 0..cycles * PAIRS {
-            let pos = self.stride * i;
+        for (i, &(pos, _)) in self.layout.iter().enumerate() {
             self.data[pos..pos + 8].copy_from_slice(&((base * PAIRS + i) as u64).to_le_bytes());
             // Even a one-byte small package must differ from the poison.
             self.data[pos] |= 0x80;
@@ -135,20 +205,15 @@ impl Submission {
         self.work.clear();
         self.receives.clear();
         self.expected.clear();
-        buf.prepare(memory, base, cycles)?;
+        buf.prepare(memory, case, base, cycles)?;
         for i in 0..cycles {
             let round = base + i;
             let mut id = (round * WR_PER_CYCLE) as u64;
             for (k, op) in OPERATIONS.into_iter().enumerate() {
                 let position = i * PAIRS + k;
-                let small = (round * PAIRS + k) % 2 == 1;
-                let n = if small {
-                    case.opts.small.unwrap_or(case.bytes)
-                } else {
-                    case.bytes
-                };
+                let (offset, n) = buf.layout[position];
                 let mut update = buf.source.request(id + 1, op, n as u32);
-                update.local_offset = (position * buf.stride) as u64;
+                update.local_offset = offset as u64;
                 update.rkey = buf.remote[i];
                 if op == Send {
                     self.receives.push((
@@ -294,6 +359,18 @@ pub(super) fn execute(case: Case<'_>, client: &Client, q: &mut Queue) -> io::Res
         checked += submission.verify(&memory, &buffers, q)?;
     }
     let elapsed = start.elapsed();
+    let pairs = total * PAIRS;
+    let large = if case.opts.small.is_some() {
+        pairs.div_ceil(case.every())
+    } else {
+        pairs
+    };
+    let data_bytes = large * case.bytes + (pairs - large) * case.opts.small.unwrap_or(case.bytes);
+    let atomics = total * 16;
+    check(
+        samples.bytes[0] == data_bytes * 2 + atomics && checked == data_bytes + atomics,
+        "mixed-byte accounting mismatch",
+    )?;
     let mut read = buffers
         .words
         .request(case.count as u64 + 1, RdmaRead, (case.qd * 8) as u32);

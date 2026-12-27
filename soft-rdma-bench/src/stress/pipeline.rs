@@ -82,12 +82,17 @@ impl Samples {
         } = *case;
         let seconds = elapsed.as_secs_f64();
         if opts.json {
+            let mix = if opts.small.is_some() {
+                sliding::mix_summary(case, &self.nanos[0])
+            } else {
+                String::new()
+            };
             let samples = &mut self.nanos[0];
             samples.sort_unstable();
             let n = samples.len();
             let rank = |k: usize| samples[(k * n).div_ceil(1000) - 1] as f64 / 1000.;
             let workload = format!(
-                r#""iterations":{n},"qd":{qd},"peak_inflight":{peak},"payload":{},"small_bytes":{},"bytes":{},"seconds":{seconds:.6},"ops_s":{:.2},"MB_s":{:.3},"p50_us":{:.3},"p95_us":{:.3},"p99_us":{:.3},"p99_9_us":{:.3},"errors":{},"verified":true"#,
+                r#""iterations":{n},"qd":{qd},"peak_inflight":{peak},"payload":{},"small_bytes":{},"bytes":{},"seconds":{seconds:.6},"ops_s":{:.2},"MB_s":{:.3},"p50_us":{:.3},"p95_us":{:.3},"p99_us":{:.3},"p99_9_us":{:.3},"errors":{},"verified":true{mix}"#,
                 case.bytes,
                 opts.small.unwrap_or(case.bytes),
                 self.bytes[0],
@@ -451,6 +456,7 @@ pub(crate) fn pipeline(
             bytes: 4096,
             opts: Options {
                 small: None,
+                large_every: None,
                 ..opts
             },
             ..case
