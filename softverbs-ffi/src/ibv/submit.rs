@@ -394,7 +394,11 @@ unsafe extern "C" fn ibv_post_send(qp: Ptr, first: *mut SendWr, bad: *mut *mut S
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibv_post_recv(qp: Ptr, first: *mut RecvWr, bad: *mut *mut RecvWr) -> i32 {
+pub(super) unsafe extern "C" fn ibv_post_recv(
+    qp: Ptr,
+    first: *mut RecvWr,
+    bad: *mut *mut RecvWr,
+) -> i32 {
     // SAFETY: the submitted list and output slot stay live during post,
     // and the application keeps registered destinations until their WC.
     unsafe {

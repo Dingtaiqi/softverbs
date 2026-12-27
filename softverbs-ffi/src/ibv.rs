@@ -169,6 +169,12 @@ fn with<T>(p: Ptr, f: impl FnOnce(&Owner, &mut State) -> Result<T>) -> Result<T>
     if s.client.is_none() {
         return Err(HANDLE);
     }
+    // A heartbeat may have lost its peer between calls. A caller that
+    // polls without waiting for an event must also see the dead session,
+    // including when it first attempts to release a QP with posted receives.
+    if !s.failed && s.client.as_ref().is_some_and(Client::is_closed) {
+        s.abort();
+    }
     let result = catch(|| f(&owner, &mut s));
     if matches!(result, Err(IO | PANIC)) && !s.failed {
         s.abort();

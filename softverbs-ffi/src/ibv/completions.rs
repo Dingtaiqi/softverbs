@@ -146,7 +146,13 @@ unsafe extern "C" fn sv_ibv_get_cq_event_ms(
                 .channel
                 .clone())
         })?;
-        let (id, _) = ch.get(timeout_ms)?;
+        // Propagate a channel's transport error *under* the owner lock.
+        // Do not let an idle disconnect leave posted receives pinning QPs
+        // until an unrelated submission happens to observe the same loss.
+        let event = match ch.get(timeout_ms) {
+            Err(IO) => Err(IO),
+            other => Ok(other?),
+        };
         // Do not hold the object table across a wait. Delivered events pin
         // their CQs until ack. Confirm identity again after the wait.
         with(channel, |_, s| {
@@ -154,6 +160,8 @@ unsafe extern "C" fn sv_ibv_get_cq_event_ms(
             if !Arc::ptr_eq(&ch, current) {
                 return Err(HANDLE);
             }
+            let (id, _) = event?;
+            s.live()?;
             let q = s
                 .cqs
                 .values()
@@ -237,4 +245,95 @@ extern "C" fn ibv_wc_status_str(code: i32) -> *const c_char {
         _ => c"unknown completion status",
     }
     .as_ptr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soft_rdma_net::v2::{self, Stream};
+    use std::{
+        net::{Shutdown, TcpListener},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn event_error_retires_posted_receives_before_caller_cleanup() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let params = Params {
+            backend: 4,
+            flags: 0,
+            peer_ipv4: [127, 0, 0, 1],
+            peer_port: listener.local_addr().unwrap().port(),
+            ..Params::shm(None).unwrap()
+        };
+        let (tx, rx) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            tx.send(stream.try_clone().unwrap()).unwrap();
+            v2::serve(Stream::new(stream).unwrap(), Access::ALL)
+        });
+        let ctx = open(&params).unwrap();
+        let pd = ibv_alloc_pd(ctx);
+        let channel = ibv_create_comp_channel(ctx);
+        let cq = ibv_create_cq(ctx, 4, ptr::null_mut(), channel, 0);
+        let init = Init {
+            user: ptr::null_mut(),
+            tx: cq,
+            rx: cq,
+            srq: ptr::null_mut(),
+            cap: Cap {
+                send: 1,
+                recv: 1,
+                send_sge: 1,
+                recv_sge: 1,
+                inline: 0,
+            },
+            kind: 2,
+            sq_sig_all: 1,
+        };
+        let mut destination = 0u64;
+        // SAFETY: every descriptor and registration stays live until
+        // teardown. Only the socket belonging to this test is closed.
+        unsafe {
+            let qp = ibv_create_qp(pd, &init);
+            let mr = ibv_reg_mr(pd, ptr::addr_of_mut!(destination).cast(), 8, 1);
+            assert!(!qp.is_null() && !mr.is_null());
+            let seg = Segment {
+                address: ptr::addr_of!(destination) as u64,
+                length: 8,
+                lkey: (*mr.cast::<Mr>()).lkey,
+            };
+            let mut recv = RecvWr {
+                id: 7,
+                next: ptr::null_mut(),
+                list: &seg,
+                count: 1,
+            };
+            assert_eq!(submit::ibv_post_recv(qp, &mut recv, ptr::null_mut()), 0);
+            assert_eq!(ibv_destroy_qp(qp), 16);
+            assert_eq!(ibv_req_notify_cq(cq, 0), 0);
+            let remote = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            remote.shutdown(Shutdown::Both).unwrap();
+            let mut result = ptr::null_mut();
+            let mut cookie = ptr::null_mut();
+            assert_eq!(
+                sv_ibv_get_cq_event_ms(channel, &mut result, &mut cookie, 5000),
+                -1
+            );
+            assert!(result.is_null() && cookie.is_null());
+            // Even the very first cleanup calls must succeed. The dead
+            // transport is reported by polling and by the final FIN attempt.
+            assert_eq!(ibv_poll_cq(cq, 1, &mut Completion::default()), -5);
+            assert_eq!(ibv_destroy_qp(qp), 0);
+            assert_eq!(ibv_dereg_mr(mr), 0);
+            assert_eq!(ibv_destroy_cq(cq), 0);
+            assert_eq!(ibv_destroy_comp_channel(channel), 0);
+            assert_eq!(ibv_dealloc_pd(pd), 0);
+            assert_eq!(ibv_close_device(ctx), 5);
+            assert!(!OWNERS.lock().unwrap().contains_key(&(ctx as usize)));
+        }
+        assert!(peer.join().unwrap().is_err());
+    }
 }
