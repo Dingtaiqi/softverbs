@@ -1078,6 +1078,40 @@ mod boundary_tests {
         );
     }
     #[test]
+    fn window_cut_keeps_outstanding_slots_and_limits_new_transmissions() {
+        let (mut io, mut stats) = (Capture::default(), Stats::default());
+        let observer = Observer::default();
+        let flow = observer.open(1, Config::default());
+        let mut lane = Lane::new(flow.clone());
+        lane.start(1, 1, false, vec![4; CHUNK * 32], &mut io, &mut stats)
+            .unwrap();
+        assert_eq!(io.0.len(), WINDOW);
+        for _ in 0..32 {
+            flow.rtt(Duration::from_micros(40));
+        }
+        for _ in 0..128 {
+            flow.rtt(Duration::from_millis(4));
+        }
+        assert_eq!(observer.qp_metrics(1).unwrap().cwnd, 2);
+        let tx = lane.tx.as_mut().unwrap();
+        tx.send_window(&mut io, &mut stats).unwrap();
+        assert_eq!(tx.slots.len(), WINDOW);
+        let ack = Frame {
+            reply: true,
+            ack: true,
+            i: WINDOW - 1,
+            ..tx.header
+        };
+        tx.acknowledge(ack, &mut stats);
+        tx.send_window(&mut io, &mut stats).unwrap();
+        assert_eq!((tx.base, tx.slots.len()), (WINDOW - 1, 2));
+        assert_eq!(io.0.len(), WINDOW + 1);
+        assert_eq!(flow.available(), 0);
+        drop(lane);
+        assert_eq!(flow.available(), 2);
+    }
+
+    #[test]
     fn outside_sent_ack_does_not_advance() {
         let (mut io, mut stats, mut lane) = (Capture::default(), Stats::default(), Lane::default());
         lane.start(1, 1, false, vec![4; CHUNK * 13], &mut io, &mut stats)
