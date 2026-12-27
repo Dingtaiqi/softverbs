@@ -245,3 +245,92 @@ fn cross_qp_fetch_add_returns_each_old_word_exactly_once() -> io::Result<()> {
     assert_eq!(peer.join().unwrap()?.operations, 2048);
     Ok(())
 }
+
+#[test]
+fn lost_result_replays_original_data_even_after_another_qp_changed_the_word() -> io::Result<()> {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        time::Duration,
+    };
+    use v2::Transport;
+    struct Gate {
+        io: Socket,
+        closed: Arc<AtomicBool>,
+        executed: Option<mpsc::Sender<()>>,
+        saved: Option<Vec<u8>>,
+    }
+    impl Transport for Gate {
+        fn transmit(&mut self, p: &[u8]) -> io::Result<()> {
+            if p[4..6] == [1, 0] && p[16..20] == 1u32.to_be_bytes() {
+                if let Some(saved) = &self.saved {
+                    assert_eq!(saved, p, "the original reply must be replayed verbatim");
+                } else {
+                    self.saved = Some(p.to_vec());
+                    self.executed.take().unwrap().send(()).unwrap();
+                }
+                if self.closed.load(SeqCst) {
+                    return Ok(());
+                }
+            }
+            self.io.transmit(p)
+        }
+        fn receive(&mut self, out: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            self.io.receive(out, timeout)
+        }
+    }
+    for op in [AtomicCmpAndSwp, AtomicFetchAndAdd] {
+        let (a, b) = Socket::pair("udp")?;
+        let (tx, rx) = mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(true));
+        let gate = Gate {
+            io: b,
+            closed: closed.clone(),
+            executed: Some(tx),
+            saved: None,
+        };
+        let peer = thread::spawn(move || v2::serve(gate, Access::ALL));
+        let c = Client::connect(a)?;
+        let mut first = c.open()?;
+        let mut second = c.open()?;
+        let dst = c.register(8, Access::ALL)?;
+        let job = thread::spawn(move || -> io::Result<()> {
+            let mut reg = Registry::default();
+            let m = reg.register(8, Access::LOCAL_WRITE).unwrap();
+            let word = [m.sge(0, 8)];
+            reg.scatter(&word, &[0xaa; 8]).unwrap();
+            let mut wr = m.request(7, op, 8);
+            wr.rkey = dst.rkey;
+            wr.compare_add = if op == AtomicCmpAndSwp { 0 } else { 11 };
+            wr.swap = 11;
+            assert_eq!(first.submit(&mut reg, wr, &word)?.bytes, 8);
+            assert_eq!(reg.gather(&word).unwrap(), 0u64.to_le_bytes());
+            first.close()?;
+            Ok(())
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut reg = Registry::default();
+        let m = reg.register(8, Access::LOCAL_WRITE).unwrap();
+        let word = [m.sge(0, 8)];
+        let mut wr = m.request(8, AtomicFetchAndAdd, 8);
+        wr.rkey = dst.rkey;
+        wr.compare_add = 31;
+        assert_eq!(second.submit(&mut reg, wr, &word)?.bytes, 8);
+        assert_eq!(reg.gather(&word).unwrap(), 11u64.to_le_bytes());
+        closed.store(false, SeqCst);
+        job.join().unwrap()?;
+        wr.opcode = RdmaRead;
+        assert_eq!(second.submit(&mut reg, wr, &word)?.bytes, 8);
+        assert_eq!(reg.gather(&word).unwrap(), 42u64.to_le_bytes());
+        second.close()?;
+        c.deregister(dst.rkey)?;
+        assert_eq!(c.finish()?.operations, 3);
+        let stats = peer.join().unwrap()?;
+        assert!(stats.retransmits > 0);
+        assert_eq!(stats.operations, 3);
+    }
+    Ok(())
+}
