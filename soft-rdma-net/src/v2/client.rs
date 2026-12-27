@@ -250,6 +250,11 @@ impl Client {
         let worker = thread::Builder::new().name("srd2".into()).spawn(move || {
             let result = run(io, rx, epoch, config, live);
             failed.store(true, Ordering::Release);
+            if let Err(error) = &result
+                && std::env::var_os("SOFTVERBS_TRACE").is_some()
+            {
+                eprintln!("SRD2 worker terminated: {error:?}");
+            }
             result
         })?;
         let c = Self(Arc::new(Shared {
@@ -636,6 +641,12 @@ impl Prepared {
         };
         Ok(Self { wr, input })
     }
+    /// A read/atomic request has no inline payload. For write-like requests
+    /// conservatively include the longest header in the fragment budget.
+    pub(super) fn fits_one_fragment(&self) -> bool {
+        self.input.is_none() || self.wr.len as usize <= wire::CHUNK - 37
+    }
+
     pub(super) fn encode(self) -> Vec<u8> {
         let mut p = encode_header(self.wr);
         if let Some(input) = self.input {

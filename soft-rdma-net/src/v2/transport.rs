@@ -29,8 +29,13 @@ impl Transport for Socket {
 /// receive deadline expires. A partial write always poisons the entire session.
 pub struct Stream {
     socket: TcpStream,
-    frame: [u8; wire::PACKET + 2],
-    have: usize,
+    // A single read can contain a prefix, payload and multiple following
+    // frames. Preserve leftovers across timeout boundaries. At most one
+    // incomplete wire frame ever needs to be compacted.
+    buffer: Box<[u8; 16 * 1024]>,
+    head: usize,
+    end: usize,
+    timeout: Option<Duration>,
 }
 
 impl Stream {
@@ -39,8 +44,10 @@ impl Stream {
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         Ok(Self {
             socket,
-            frame: [0; wire::PACKET + 2],
-            have: 0,
+            buffer: Box::new([0; 16 * 1024]),
+            head: 0,
+            end: 0,
+            timeout: None,
         })
     }
 }
@@ -58,29 +65,36 @@ impl Transport for Stream {
     fn receive(&mut self, into: &mut [u8], timeout: Duration) -> io::Result<usize> {
         let started = Instant::now();
         loop {
-            let target = if self.have < 2 {
-                2
-            } else {
-                let n = u16::from_be_bytes([self.frame[0], self.frame[1]]) as usize;
+            let unread = &self.buffer[self.head..self.end];
+            if unread.len() >= 2 {
+                let n = u16::from_be_bytes([unread[0], unread[1]]) as usize;
                 if !(1..=wire::PACKET).contains(&n) || n > into.len() {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                if self.have == n + 2 {
-                    into[..n].copy_from_slice(&self.frame[2..n + 2]);
-                    self.have = 0;
+                if unread.len() >= n + 2 {
+                    into[..n].copy_from_slice(&unread[2..n + 2]);
+                    self.head += n + 2;
                     return Ok(n);
                 }
-                n + 2
-            };
+            }
             let remain = timeout
                 .checked_sub(started.elapsed())
                 .ok_or(ErrorKind::TimedOut)?;
-            self.socket.set_read_timeout(Some(timeout_ms(remain)))?;
-            let n = self.socket.read(&mut self.frame[self.have..target])?;
+            let period = timeout_ms(remain);
+            if self.timeout != Some(period) {
+                self.socket.set_read_timeout(Some(period))?;
+                self.timeout = Some(period);
+            }
+            if self.head != 0 {
+                self.buffer.copy_within(self.head..self.end, 0);
+                self.end -= self.head;
+                self.head = 0;
+            }
+            let n = self.socket.read(&mut self.buffer[self.end..])?;
             if n == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
-            self.have += n;
+            self.end += n;
         }
     }
 }

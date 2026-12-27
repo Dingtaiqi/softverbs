@@ -229,3 +229,75 @@ fn full_sized_independent_messages_share_a_stream_with_tiny_verbs() -> io::Resul
     }
     Ok(())
 }
+
+#[test]
+fn lost_replacement_cannot_repeat_the_implicitly_acknowledged_atomic() -> io::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Loss {
+        io: Socket,
+        lost: bool,
+        final_ack: Arc<AtomicBool>,
+    }
+    impl Transport for Loss {
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<()> {
+            if packet[6] & 0x7f == 1 && packet[16..20] == 1u32.to_be_bytes() {
+                let seq = u64::from_be_bytes(packet[20..28].try_into().unwrap()) / STRIDE;
+                if packet[5] == 1 {
+                    // The first in-order response must be acknowledged by the
+                    // replacement, not a separate datagram. Re-ACKs after the
+                    // deliberate loss remain valid.
+                    assert!(self.lost || seq != 0);
+                    if seq == 2 {
+                        self.final_ack.store(true, Ordering::Release);
+                    }
+                } else if seq == 1 && !self.lost {
+                    self.lost = true;
+                    return Ok(());
+                }
+            }
+            self.io.transmit(packet)
+        }
+        fn receive(&mut self, b: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            self.io.receive(b, timeout)
+        }
+    }
+    let (a, b) = Socket::pair("udp")?;
+    let peer = thread::spawn(move || v2::serve(b, Access::ALL));
+    let final_ack = Arc::new(AtomicBool::new(false));
+    let client = Client::connect(Loss {
+        io: a,
+        lost: false,
+        final_ack: final_ack.clone(),
+    })?;
+    let mut q = client.open()?;
+    let mut reg = Registry::default();
+    let mr = reg.register(24, Access::ALL).unwrap();
+    let remote = client.register(8, Access::ALL)?;
+    let ops = [0u64, 1, 2].map(|id| WorkRequest {
+        local_offset: id * 8,
+        rkey: remote.rkey,
+        compare_add: 1,
+        ..mr.request(id, AtomicFetchAndAdd, 8)
+    });
+    let done = q.post_send_sliding(&mut reg, &ops, 1)?;
+    assert!(done.iter().all(|c| c.completion.status == Status::Success));
+    assert!(final_ack.load(Ordering::Acquire));
+    let data = reg.gather(&[mr.sge(0, 24)]).unwrap();
+    assert_eq!(
+        data,
+        [0u64, 1, 2]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    q.close()?;
+    client.deregister(remote.rkey)?;
+    let stats = client.finish()?;
+    assert!(stats.retransmits >= 1);
+    let server = peer.join().unwrap()?;
+    assert_eq!((server.operations, server.credit_refills), (3, 2));
+    Ok(())
+}

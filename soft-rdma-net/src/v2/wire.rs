@@ -184,8 +184,7 @@ impl Flight {
     }
 
     fn implicit_ack(&self) {
-        if !self.header.reply
-            && let Some(s) = self.slots.iter().rev().find(|s| !s.received)
+        if let Some(s) = self.slots.iter().rev().find(|s| !s.received)
             && s.attempts == 1
             && !s.replayed
         {
@@ -309,6 +308,10 @@ struct Inflight {
     reserved: u64,
     messages: Vec<Message>,
     queued: std::vec::IntoIter<client::Prepared>,
+    // A nonempty hint proves that every active packet was sent completely,
+    // and no retry can expire before this instant. ACKs can make the hint
+    // early but never late. Waiting credits and segmented sends disable it.
+    short_deadline: Option<Instant>,
 }
 
 impl Inflight {
@@ -336,6 +339,18 @@ impl Inflight {
         };
     }
 
+    fn note_start(&mut self, index: usize) {
+        if let Some(deadline) = self.short_deadline {
+            self.short_deadline = self.messages[index]
+                .wire
+                .tx
+                .as_ref()
+                .filter(|tx| tx.header.len <= CHUNK)
+                .and_then(|tx| tx.slots.front())
+                .map(|s| deadline.min(s.deadline));
+        }
+    }
+
     fn issue_one(
         &mut self,
         epoch: u64,
@@ -355,6 +370,7 @@ impl Inflight {
         m.wire.more = self.queued.len() >= width;
         m.sent = Instant::now();
         m.wire.start(epoch, qp, false, bytes, io, stats)?;
+        self.note_start(index);
         stats.inflight_requests += 1;
         stats.peak_inflight = stats.peak_inflight.max(index + 1);
         Ok(())
@@ -452,6 +468,7 @@ impl Lane {
             reserved: u64::from(width),
             messages,
             queued: Vec::new().into_iter(),
+            short_deadline: Some(since + Duration::from_millis(RTO_MS)),
         })))
     }
     /// Issue one first transmission per message before the receive loop runs.
@@ -557,6 +574,13 @@ impl Lane {
             {
                 return Ok(());
             }
+            if f.i == 0
+                && let Some(old) = &w.messages[index].wire.tx
+                && old.header.reply
+                && old.header.len <= CHUNK
+            {
+                old.implicit_ack();
+            }
             w.init(seq);
             stats.credit_refills += 1;
         }
@@ -567,7 +591,20 @@ impl Lane {
         if m.wire.more != f.more {
             return Ok(());
         }
-        if let Some(bytes) = m.wire.accept(f, payload, io, stats)? {
+        // The next request in this slot is a reliable ACK for its reply.
+        // Only fuse the two when the ordered head can be refilled at once.
+        // Final slots, gaps, retransmitted images and segmented traffic keep
+        // their ordinary ACK and selective repair paths.
+        let refill_ack = f.reply
+            && !f.ack
+            && f.more
+            && seq == w.ordered
+            && f.len <= CHUNK
+            && w.queued
+                .as_slice()
+                .first()
+                .is_some_and(client::Prepared::fits_one_fragment);
+        if let Some(bytes) = m.wire.accept_with(f, payload, io, stats, refill_ack)? {
             if seq != w.ordered {
                 stats.reordered_messages += 1;
                 // While a prior gap is repaired the peer can stop retrying
@@ -627,6 +664,7 @@ impl Lane {
         w.messages[i]
             .wire
             .start(epoch, qp, true, payload, io, stats)?;
+        w.note_start(i);
         let unacked = w.messages.iter().filter(|m| m.wire.busy()).count();
         stats.peak_unacked_replies = stats.peak_unacked_replies.max(unacked);
         stats.inflight_requests += 1;
@@ -699,6 +737,16 @@ impl Lane {
             if !w.done() && now.duration_since(w.since) >= OP_TIMEOUT {
                 return Err(ErrorKind::TimedOut.into());
             }
+            if let Some(at) = w.short_deadline
+                && at > now
+            {
+                *wait = (*wait).min(at - now);
+                // A window and a root-level non-window transmission are
+                // mutually exclusive, in both directions.
+                debug_assert!(self.tx.is_none() && self.partial_since.is_none());
+                return Ok(());
+            }
+            let mut next = Some(now + BEAT);
             // Begin at the ordered head, not array index zero after a wrap.
             // Pending retries remain eligible even while cwnd is exhausted.
             let width = w.messages.len();
@@ -710,8 +758,16 @@ impl Lane {
                         m.sent = now;
                     }
                     tx.progress(now, io, stats, wait)?;
+                    if let Some(at) = next {
+                        next = tx
+                            .slots
+                            .front()
+                            .filter(|_| tx.header.len <= CHUNK)
+                            .map(|s| at.min(s.deadline));
+                    }
                 }
             }
+            w.short_deadline = next;
         }
         if self
             .partial_since
@@ -732,6 +788,16 @@ impl Lane {
         bytes: &[u8],
         io: &mut dyn Transport,
         stats: &mut Stats,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.accept_with(f, bytes, io, stats, false)
+    }
+    fn accept_with(
+        &mut self,
+        f: Frame,
+        bytes: &[u8],
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+        refill_ack: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         if self.width == 0 {
             self.flow.receive(HEADER + bytes.len(), f.mask != 0);
@@ -817,7 +883,9 @@ impl Lane {
             self.base += 1;
         }
         // A completed request is implicitly acknowledged by its reliable reply.
-        if f.reply || self.base != chunks {
+        // A congestion cut can consume the last available credit when we
+        // sample the RTT above. In that case ACK explicitly before waiting.
+        if self.base != chunks || (f.reply && (!refill_ack || self.flow.available() == 0)) {
             ack(self.base, self.mask).send(io, &[], stats, &self.flow)?;
         }
         if self.base < chunks {

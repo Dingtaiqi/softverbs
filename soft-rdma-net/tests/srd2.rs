@@ -136,3 +136,39 @@ fn tcp_keeps_partial_prefix_and_body_on_timeout() -> io::Result<()> {
     assert_eq!(&out[..4], b"abcd");
     Ok(())
 }
+
+#[test]
+fn tcp_burst_preserves_framing_across_read_boundaries_and_short_final_prefix() -> io::Result<()> {
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+    };
+    use v2::Transport;
+    let socket = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut tx = TcpStream::connect(socket.local_addr()?)?;
+    let mut rx = v2::Stream::new(socket.accept()?.0)?;
+    let peer = std::thread::spawn(move || -> io::Result<()> {
+        let mut bytes = Vec::new();
+        for n in 1..=250u16 {
+            let size = (n * 19) % 1199 + 1;
+            bytes.extend(size.to_be_bytes());
+            bytes.extend(std::iter::repeat_n(n as u8, size as usize));
+        }
+        bytes.push(0);
+        tx.write_all(&bytes)
+    });
+    let mut out = [0u8; 1240];
+    for n in 1..=250u16 {
+        let len = rx.receive(&mut out, Duration::from_secs(3))?;
+        assert_eq!(len, usize::from((n * 19) % 1199 + 1));
+        assert!(out[..len].iter().all(|&b| b == n as u8));
+    }
+    peer.join().unwrap()?;
+    assert_eq!(
+        rx.receive(&mut out, Duration::from_secs(3))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    Ok(())
+}
