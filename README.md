@@ -22,6 +22,7 @@ soft-rdma-bench pipeline udp 1000000 32
 soft-rdma-bench pipeline tcp 1000000 32
 soft-rdma-bench chaos udp
 soft-rdma-bench idle 1000
+soft-rdma-bench session-idle udp 2000
 ```
 
 Repeat the four depths with each backend. On Windows include
@@ -39,7 +40,10 @@ Linux has no RIO backend. Selecting an unsupported backend returns an error.
   reordered fragmented batches and the final remote bytes.
 * `idle [MILLISECONDS]` compares busy polling and adaptive `wait_cq` on
   the same completion queue. It measures ready-queue latency and idle CPU
-  time for the calling thread. It does not measure a network process.
+  time for the calling thread.
+* `session-idle BACKEND MILLISECONDS` measures the combined CPU time of
+  both processes in a live, otherwise idle session. For Windows RIO, use
+  `soft-rdma-bench.exe session-idle rio 2000`.
 * Use `MemoryRegion::request` to initialize WRs. Struct literals from 0.1
   need the new `compare_add` and `swap` fields. Set both to zero for
   non-atomic operations. `Access::ALL` now also includes `REMOTE_ATOMIC`.

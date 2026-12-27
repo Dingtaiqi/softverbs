@@ -5,12 +5,16 @@ use std::{
     io::{self, Error, ErrorKind},
     mem::{size_of, size_of_val},
     net::{SocketAddr, SocketAddrV4, UdpSocket},
-    os::windows::io::{AsRawSocket, FromRawSocket},
+    os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle},
     ptr::{null, null_mut},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, Instant},
 };
-use windows_sys::Win32::Networking::WinSock::*;
+use windows_sys::Win32::{
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Networking::WinSock::*,
+    System::Threading::{CreateEventW, WaitForSingleObject},
+};
 
 const INVALID_ID: RIO_BUFFERID = u32::MAX as isize;
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,6 +51,8 @@ struct Channel {
     id: RIO_BUFFERID,
     storage: Vec<u8>,
     pending: u64,
+    event: Option<OwnedHandle>,
+    armed: bool,
 }
 
 fn wsa_error(stage: &'static str) -> Error {
@@ -110,6 +116,7 @@ impl Rio {
                 || api.RIOCreateCompletionQueue.is_none()
                 || api.RIOCreateRequestQueue.is_none()
                 || api.RIODequeueCompletion.is_none()
+                || api.RIONotify.is_none()
                 || api.RIORegisterBuffer.is_none()
                 || api.RIODeregisterBuffer.is_none()
                 || api.RIOCloseCompletionQueue.is_none()
@@ -219,12 +226,31 @@ impl Channel {
             id: INVALID_ID,
             storage: Vec::new(),
             pending: 0,
+            event: None,
+            armed: false,
         }
     }
 
     fn init(&mut self, api: &RIO_EXTENSION_FUNCTION_TABLE, depth: usize) -> io::Result<()> {
         self.storage = vec![0; MAX_PACKET * depth];
-        self.cq = unsafe { api.RIOCreateCompletionQueue.unwrap()(depth as u32 + 2, null()) };
+        // SAFETY: one private auto-reset event per CQ. OwnedHandle outlives
+        // the completion queue, including a pending one-shot notification.
+        let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
+        if handle.is_null() {
+            return Err(Error::last_os_error());
+        }
+        self.event = Some(unsafe { OwnedHandle::from_raw_handle(handle) });
+        let notification = RIO_NOTIFICATION_COMPLETION {
+            Type: RIO_EVENT_COMPLETION,
+            Anonymous: RIO_NOTIFICATION_COMPLETION_0 {
+                Event: RIO_NOTIFICATION_COMPLETION_0_0 {
+                    EventHandle: handle,
+                    NotifyReset: 0,
+                },
+            },
+        };
+        // SAFETY: the descriptor references the private event owned above.
+        self.cq = unsafe { api.RIOCreateCompletionQueue.unwrap()(depth as u32 + 2, &notification) };
         if self.cq == 0 {
             return Err(wsa_error("RIOCreateCompletionQueue"));
         }
@@ -270,6 +296,39 @@ impl Channel {
         Ok(())
     }
 
+    #[cold]
+    fn sleep_until_completion(
+        &mut self,
+        api: &RIO_EXTENSION_FUNCTION_TABLE,
+        left: Duration,
+    ) -> io::Result<()> {
+        // RIONotify signals even if the CQ became nonempty between dequeue
+        // and arming. A timed-out wait leaves that notification outstanding.
+        // Consume the auto-reset event once before arming another one.
+        if !self.armed {
+            // SAFETY: the owning thread has a live, event-backed RIO CQ.
+            let code = unsafe { api.RIONotify.unwrap()(self.cq) };
+            if code != 0 {
+                return Err(Error::from_raw_os_error(code));
+            }
+            self.armed = true;
+        }
+        let millis = left
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .clamp(1, u32::MAX as u128 - 1) as u32;
+        let event = self.event.as_ref().unwrap().as_raw_handle();
+        // SAFETY: the event remains live through the synchronous wait.
+        match unsafe { WaitForSingleObject(event, millis) } {
+            WAIT_OBJECT_0 => {
+                self.armed = false;
+                Ok(())
+            }
+            WAIT_TIMEOUT => Err(ErrorKind::TimedOut.into()),
+            _ => Err(Error::last_os_error()),
+        }
+    }
+
     fn wait(
         &mut self,
         api: &RIO_EXTENSION_FUNCTION_TABLE,
@@ -290,14 +349,22 @@ impl Channel {
                 }
                 0 => {
                     spins = spins.wrapping_add(1);
-                    if timeout.is_zero() || spins & 127 == 0 {
-                        if start.elapsed() >= timeout {
+                    if timeout.is_zero() {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    // Preserve the short, ready-to-ready path. Checking the
+                    // clock every 128 polls avoids paying for it on each miss.
+                    if spins & 127 == 0 {
+                        let elapsed = start.elapsed();
+                        if elapsed >= timeout {
                             return Err(ErrorKind::TimedOut.into());
                         }
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
+                        if elapsed >= Duration::from_micros(64) {
+                            self.sleep_until_completion(api, timeout - elapsed)?;
+                            continue;
+                        }
                     }
+                    std::hint::spin_loop();
                 }
                 _ => return Err(Error::other("RIO_CORRUPT_CQ")),
             }
@@ -313,6 +380,7 @@ impl Channel {
                 // I/O memory. Expose this as an explicit resource-test failure.
                 QUARANTINED.fetch_add(1, Relaxed);
                 std::mem::forget(std::mem::take(&mut self.storage));
+                std::mem::forget(self.event.take());
                 return;
             }
         }
@@ -398,17 +466,32 @@ mod tests {
         a.connect(b.local_addr()?)?;
         b.connect(a.local_addr()?)?;
         let mut dst = [0; 1024];
-        for timeout in [Duration::ZERO, Duration::from_millis(3)] {
+        // Multiple expirations must keep a single RIONotify outstanding.
+        for timeout in [
+            Duration::ZERO,
+            Duration::from_millis(3),
+            Duration::from_millis(4),
+        ] {
             assert_eq!(
                 b.recv_timeout(&mut dst, timeout).unwrap_err().kind(),
                 ErrorKind::TimedOut
             );
         }
+        assert!(b.rx.armed);
         a.send(b"abcdefgh")?;
         assert_eq!(
             b.recv(&mut dst[..2]).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+        // A successful hot dequeue can leave a signalled event. A later
+        // wait must consume it and rearm, without reporting a phantom packet.
+        assert_eq!(
+            b.recv_timeout(&mut dst, Duration::from_millis(3))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut
+        );
+        assert!(b.rx.armed);
         for batch in 0..8 {
             let mut seen = [false; RX_DEPTH];
             for i in 0..RX_DEPTH {

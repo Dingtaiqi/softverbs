@@ -109,6 +109,15 @@ The reported CPU percent is that runtime divided by elapsed wall time.
 Counter granularity may round short waits down to zero. This measures one CQ
 consumer without any traffic or transport worker.
 
+`session-idle BACKEND MILLISECONDS` accepts 1,000 through 60,000 ms. It
+checks a four-operation cycle before and after the idle interval, keeping
+heartbeat traffic active. CPU time covers the entire requester and responder,
+including transport workers. Linux sums task runtimes from
+`/proc/<pid>/task/<tid>/schedstat` and Windows uses `GetProcessTimes`.
+Total CPU percent is normalized to one logical core and can exceed 100%.
+A reported zero means that no increment was visible at the measurement
+resolution. Use a longer interval when interpreting small changes.
+
 ## Multi-QP soak and regressions
 
 ### Reading a soak

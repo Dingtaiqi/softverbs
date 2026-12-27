@@ -190,3 +190,13 @@ fn atomic_wire_loss_reorder_and_duplicate_cache_identical_results() {
         assert!(log.contains("remaining: (0, 0, 0, 0, 0)"));
     }
 }
+
+#[test]
+fn idle_session_is_alive_before_and_after_cpu_measurement() {
+    let backend = if cfg!(windows) { "rio" } else { "udp" };
+    let csv = run(&["session-idle", backend, "1000"]);
+    let fields: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(fields[0], backend);
+    assert!(fields[4].parse::<f64>().unwrap().is_finite());
+    assert!(fields[5].parse::<u64>().unwrap() >= 2);
+}

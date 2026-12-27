@@ -150,7 +150,15 @@ Permission and bounds failures produce status replies while preserving the MR.
 
 ## Windows buffer ownership
 
-RIO owns separate RX and TX buffers and completion queues. A buffer is stable
+RIO owns separate RX and TX buffers and completion queues. Each CQ has a
+private auto-reset event. A ready dequeue bypasses notification. After
+roughly 64 microseconds of empty polling, the owner arms `RIONotify` once
+and waits on its event. Timeouts preserve the outstanding notification.
+A later hot dequeue can leave the event signalled. The next wait consumes
+that signal and checks the CQ again before rearming. A zero timeout polls
+once. The event stays alive until the CQ is closed.
+
+A buffer is stable
 from registration through completion. The 64 receive slots are posted before
 the first send. A timeout leaves them posted and each consumed slot is rearmed. On teardown the socket closes first,
 then outstanding CQEs are drained before deregistration. If cancellation
