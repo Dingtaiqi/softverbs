@@ -1,6 +1,6 @@
 # softverbs architecture
 
-This is a user-space, two-peer research transport. The data path is written in
+Version 0.4.0 is a user-space, two-peer research transport. The data path is written in
 Rust. Neither hardware verbs nor a kernel driver are required.
 
 ```text
@@ -14,7 +14,7 @@ Rust. Neither hardware verbs nor a kernel driver are required.
            |                      |
            +----------+-----------+
                       v
-                soft-rdma-core      PD / MR / QP / CQ / WR / WC
+                soft-rdma-core      PD / MR / QP / SRQ / CQ / WR / WC
 ```
 
 ## C99 interface and ownership
@@ -23,7 +23,7 @@ Rust. Neither hardware verbs nor a kernel driver are required.
 uses the platform C calling convention and fixed-width fields with default
 packing. Integer handles are allocated from one checked, monotonically
 increasing counter for the lifetime of the library. A context owns its local
-MR table, remote key table, QPs and CQs. Looking up a stale handle cannot
+MR table, remote key table, QPs, SRQs and CQs. Looking up a stale handle cannot
 dereference a caller pointer. An unknown MR used inside a WR maps to key zero
 so the usual local or remote access checks produce the appropriate WC.
 The status of a resource-management call is returned directly.
@@ -52,7 +52,7 @@ host order. The connection timeout is available for external TCP only.
   remote CQEs in one extra RPC before publishing local completions. No
   background polling thread or raw C buffer is required. Inputs to a batch
   are gathered before transmission. Local results arrive in WR order.
-- A QP with posted receives or unread local completions cannot be destroyed.
+- A QP with private posted receives or unread local completions cannot be destroyed.
   A referenced CQ cannot be destroyed. Closing a context first removes its
   ID, waits for any owner of the submission lock, invalidates children,
   discards queued completions and wakes all waiters. FIN and joining the
@@ -66,6 +66,55 @@ host order. The connection timeout is available for external TCP only.
   cannot validate arbitrary addresses. Abort-mode failures, process faults
   and concurrent unloading of the library are outside this contract.
 
+### Shared receive ownership
+
+The core [receive FIFO](soft-rdma-core/src/srq.rs) holds validated receive
+descriptors. Private queues and shared pools use the same bounded queue.
+The responder registry owns each pool once, separately from QP references.
+The registered-memory pin check visits a shared pool even when no QPs are
+attached. Allocation counts include each posted WR exactly once. QP
+closure releases the attachment, while SRQ destruction releases remaining
+receives and refuses to run with a live attachment.
+
+The responder serializes registry access. The queue lock covers the head
+check, SEND scatter and dequeue. A bad target, insufficient capacity, bad
+receive length or full destination CQ cannot consume a descriptor. After
+WRITE_WITH_IMM target validation, the remaining payload copy and completion
+commit run under exclusive registry ownership. The CQ belongs to the
+consuming QP. No server-side QP may post privately to a shared queue.
+`Channel::pair` uses the same SRD2 path as separate SHM processes. The
+descriptor FIFO stays on the responder and the SHM mailbox layout is unchanged.
+
+A nonzero limit is consumed only at a downward crossing. The responder
+maintains the pollable count. Each C binding mirrors successful admissions
+and retirements under its session lock, so a whole batch crossing the
+threshold also signals once. A separate reference-counted condition
+variable permits waiting without the writer lock. A closed pool wakes all
+waiters. The transport's heartbeat makes a silent peer failure observable.
+The RC adapter also retains each validated destination span for copyback
+to registered caller memory. A failed post neither pins new spans nor
+changes the limit.
+
+### Submission and shutdown
+
+`sv_post_send_async` uses one lazily created worker per context. Submission
+copies the bounded descriptor list into a one-slot channel. The worker
+takes the session lock, validates descriptors and checks CQ capacity.
+It confirms admission before entering the sliding transport operation.
+The locked registry serializes all later writes and deregistrations until
+ordered completion publication. There is one executing batch per session.
+An admission may block behind earlier work. The worker retains no caller
+addresses. The existing synchronous path uses the same admission checks.
+
+Close removes the public context handle, closes worker admission and joins
+the worker before retiring queues. Private receives are flushed and QPs,
+shared pools and remote registrations are released in dependency order
+before FIN. A previous-generation peer can reject the new flush opcode,
+in which case FIN still releases its session. A transport failure retires
+queues immediately. The terminal JSON snapshot counts locally abandoned
+receives and admitted asynchronous WRs without claiming their remote
+effects were rolled back.
+
 ### Completion events and RC source compatibility
 
 Each completion channel contains a condition variable, a FIFO of originating
@@ -77,6 +126,12 @@ ready. Getting an event changes it from pending to borrowed. Acknowledgement
 retires exactly that count. Polling WCs is independent. Event waits release
 the context lock, recheck the channel identity on return and observe the
 worker's closed flag on idle wakeups. Teardown broadcasts an error.
+`sv_wait_cq_events` drains the available prefix under one lock, including
+the transition from pending to borrowed. `sv_poll_cq_batch` drains into
+possibly uninitialized caller slots with no intermediate vector. Neither
+operation consumes the other queue. The JSON trace aggregates per-live-CQ
+and per-live-channel counters. A concurrent consumer can advance between
+individual observations.
 
 [The verbs adapter](include/softverbs_ibv.h) exposes stable C projections
 owned by a per-context Rust state. The directory maps live pointers to
@@ -89,6 +144,11 @@ completion becomes visible. RC QPs use their own destination number by
 default, or another QP number in the same context. On a transport failure
 the owner retires event subscriptions, stops CQs and releases posted receives.
 A first cleanup after an idle disconnect can release the QP and MR.
+The adapter keeps the established self-loopback RTS initial state. An ERR
+transition flushes private receive IDs and retains excess flush completions
+until CQ space is available. RESET requires draining previous completions.
+Reactivation uses INIT, RTR and RTS in order. An individual QP error never
+flushes a shared receive pool. Transport loss invalidates the session.
 
 ## Reliable sessions
 
@@ -157,6 +217,12 @@ effects. The application must reconcile before resubmission.
 
 `Gradient` keeps one smoothed RTT, an aging minimum and a congestion
 window per sending data QP. Timed samples exclude retransmitted fragments.
+V5 additionally assigns an increasing ordinal to each original transmission
+in one direction of that QP, shared by all its message slots. A later ACK
+can advance the repair deadline of an older hole. The sender invalidates
+its cached short-message deadline on that evidence. Replayed or retried
+fragments retain the bounded timeout path. The [loss tracker](soft-rdma-core/src/congestion.rs)
+is used by the wire sender and the deterministic simulator.
 The worker owns the state. Active-session and per-QP observers read atomic
 counters and independently sort a rolling ring of up to 4096 RTTs. Snapshots
 are observational and may span concurrent updates. The session's window

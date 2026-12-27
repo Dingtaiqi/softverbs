@@ -54,8 +54,8 @@ impl Options {
                 "--no-cc requires inflight, pipeline, soak or chaos",
             )?;
             check(
-                !options.json || cmd == "cc-sim",
-                "--metrics-json requires inflight, pipeline, soak, chaos or cc-sim",
+                !options.json || matches!(cmd, "cc-sim" | "cc-net"),
+                "--metrics-json requires inflight, pipeline, soak, chaos, cc-net or cc-sim",
             )?;
         }
         Ok((options, positional))

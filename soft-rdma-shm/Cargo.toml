@@ -13,3 +13,6 @@ libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[dev-dependencies]
+soft-rdma-net.workspace = true

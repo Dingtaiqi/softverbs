@@ -13,7 +13,8 @@ mod wire;
 pub use client::{Client, Queue, TimedCompletion};
 pub use congestion::{Config, Gradient};
 pub use metrics::{Metrics, Observer};
-pub use protocol::{RemoteSge, serve, serve_observed, serve_with};
+pub use protocol::{RemoteSge, serve, serve_mode, serve_observed, serve_observed_mode, serve_with};
+pub use soft_rdma_core::congestion::CcMode;
 pub use soft_rdma_core::verbs::{Registry, Sge, Transport};
 use soft_rdma_core::{
     Access, Opcode, RemoteRegion, Status, WorkCompletion, WorkRequest,

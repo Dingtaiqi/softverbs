@@ -1,6 +1,7 @@
 //! Session-owned memory. A posted receive pins its SGEs until completion.
 //! No caller-supplied pointer, offset or key is used before full validation.
 use super::*;
+use crate::srq::SharedReceiveQueue;
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 pub const MAX_MR: usize = 8 << 20;
@@ -189,24 +190,35 @@ struct Posted {
 
 struct Lane {
     qp: QueuePair,
-    posted: VecDeque<Posted>,
+    posted: Arc<SharedReceiveQueue<Posted>>,
+    srq: Option<u32>,
 }
 
 #[derive(Default)]
 pub struct Verbs {
     memory: Registry,
     lanes: HashMap<u32, Lane>,
+    srqs: HashMap<u32, Arc<SharedReceiveQueue<Posted>>>,
+    next_srq: u32,
     next: u32,
 }
 
 impl Verbs {
+    fn queues(&self) -> impl Iterator<Item = &SharedReceiveQueue<Posted>> {
+        self.srqs.values().map(Arc::as_ref).chain(
+            self.lanes
+                .values()
+                .filter(|l| l.srq.is_none())
+                .map(|l| l.posted.as_ref()),
+        )
+    }
     pub fn allocated(&self) -> (usize, usize, usize, usize, usize) {
         let (mrs, bytes) = self.memory.allocated();
         (
             mrs,
             bytes,
             self.lanes.len(),
-            self.lanes.values().map(|l| l.posted.len()).sum(),
+            self.queues().map(SharedReceiveQueue::len).sum(),
             self.lanes
                 .values()
                 .map(|l| l.qp.cq.queue.lock().unwrap().len())
@@ -218,11 +230,10 @@ impl Verbs {
     }
     pub fn deregister(&mut self, rkey: u32) -> Result<(), Status> {
         let mr = self.memory.resolve(rkey)?;
-        if self.lanes.values().any(|lane| {
-            lane.posted
-                .iter()
-                .any(|p| p.list.iter().any(|s| s.lkey == mr.lkey()))
-        }) {
+        if self
+            .queues()
+            .any(|queue| queue.contains(|p| p.list.iter().any(|s| s.lkey == mr.lkey())))
+        {
             return Err(Status::InvalidState);
         }
         self.memory.deregister(mr)
@@ -234,42 +245,102 @@ impl Verbs {
         mr.remote().check(Opcode::RdmaWrite, key, offset, len)?;
         Ok(mr.sge(offset, len))
     }
+    pub fn create_srq(&mut self, depth: u32, limit: u32) -> Result<u32, Status> {
+        if self.srqs.len() >= MAX_QPS {
+            return Err(Status::QueueFull);
+        }
+        let queue = SharedReceiveQueue::new(depth as usize, limit as usize)?;
+        self.next_srq = self.next_srq.checked_add(1).ok_or(Status::QueueFull)?;
+        self.srqs.insert(self.next_srq, Arc::new(queue));
+        Ok(self.next_srq)
+    }
+
+    fn srq(&self, id: u32) -> Result<&Arc<SharedReceiveQueue<Posted>>, Status> {
+        self.srqs.get(&id).ok_or(Status::InvalidState)
+    }
+
+    pub fn modify_srq(&self, id: u32, limit: u32) -> Result<(), Status> {
+        self.srq(id)?.modify(limit as usize)
+    }
+
+    pub fn poll_srq_limit(&self, id: u32) -> Result<bool, Status> {
+        Ok(self.srq(id)?.wait_limit(Duration::ZERO))
+    }
+
+    pub fn destroy_srq(&mut self, id: u32) -> Result<(), Status> {
+        if self.lanes.values().any(|lane| lane.srq == Some(id)) {
+            return Err(Status::InvalidState);
+        }
+        self.srqs.remove(&id).ok_or(Status::InvalidState)?;
+        Ok(())
+    }
+
+    pub fn post_srq_receive(&self, srq: u32, id: u64, list: Vec<Sge>) -> Result<(), Status> {
+        let queue = self.srq(srq)?;
+        let capacity = self.memory.validate(&list, Opcode::Recv)?;
+        queue.post(Posted { id, list, capacity })
+    }
+
     pub fn open(&mut self) -> Result<u32, Status> {
+        self.open_queue(None)
+    }
+
+    pub fn open_srq(&mut self, srq: u32) -> Result<u32, Status> {
+        self.open_queue(Some(srq))
+    }
+
+    fn open_queue(&mut self, srq: Option<u32>) -> Result<u32, Status> {
+        let posted = match srq {
+            Some(id) => self.srq(id)?.clone(),
+            None => Arc::new(SharedReceiveQueue::new(DEPTH, 0)?),
+        };
         if self.lanes.len() >= MAX_QPS || self.next >= u32::MAX - 1 {
             return Err(Status::QueueFull);
         }
         self.next = self.next.checked_add(1).ok_or(Status::QueueFull)?;
         let mut qp = self.memory.pd.queue_pair(DEPTH);
         qp.activate()?;
-        self.lanes.insert(
-            self.next,
-            Lane {
-                qp,
-                posted: VecDeque::new(),
-            },
-        );
+        self.lanes.insert(self.next, Lane { qp, posted, srq });
         Ok(self.next)
     }
     pub fn close(&mut self, qpn: u32) -> Result<(), Status> {
         let lane = self.lanes.get(&qpn).ok_or(Status::InvalidState)?;
-        if !lane.posted.is_empty() || !lane.qp.cq.queue.lock().unwrap().is_empty() {
+        if (lane.srq.is_none() && !lane.posted.is_empty())
+            || !lane.qp.cq.queue.lock().unwrap().is_empty()
+        {
             return Err(Status::InvalidState);
         }
         self.lanes.remove(&qpn);
         Ok(())
     }
+    /// A QP error retires only its own RQ, never a shared pool.
+    pub fn flush_receives(&mut self, qpn: u32) -> Result<usize, Status> {
+        let lane = self.lanes.get(&qpn).ok_or(Status::InvalidState)?;
+        Ok(if lane.srq.is_some() {
+            0
+        } else {
+            lane.posted.flush()
+        })
+    }
+
+    fn private_lane(&self, qpn: u32) -> Result<&Lane, Status> {
+        self.lanes
+            .get(&qpn)
+            .filter(|l| l.srq.is_none())
+            .ok_or(Status::InvalidState)
+    }
+
     pub fn post_receive(&mut self, qpn: u32, id: u64, list: Vec<Sge>) -> Result<(), Status> {
-        let lane = self.lanes.get_mut(&qpn).ok_or(Status::InvalidState)?;
+        let lane = self.private_lane(qpn)?;
         if lane.posted.len() >= DEPTH {
             return Err(Status::QueueFull);
         }
         let capacity = self.memory.validate(&list, Opcode::Recv)?;
-        lane.posted.push_back(Posted { id, list, capacity });
-        Ok(())
+        lane.posted.post(Posted { id, list, capacity })
     }
     /// Every SGE and the total queue capacity are checked before publication.
     pub fn post_recv_batch(&mut self, qpn: u32, entries: &[(u64, Sge)]) -> Result<(), Status> {
-        let lane = self.lanes.get_mut(&qpn).ok_or(Status::InvalidState)?;
+        let lane = self.private_lane(qpn)?;
         if entries.len() > DEPTH - lane.posted.len() {
             return Err(Status::QueueFull);
         }
@@ -277,12 +348,12 @@ impl Verbs {
             self.memory
                 .validate(std::slice::from_ref(sg), Opcode::Recv)?;
         }
-        lane.posted.extend(entries.iter().map(|&(id, sg)| Posted {
-            id,
-            list: vec![sg],
-            capacity: sg.len as usize,
-        }));
-        Ok(())
+        lane.posted
+            .post_batch(entries.iter().map(|&(id, sg)| Posted {
+                id,
+                list: vec![sg],
+                capacity: sg.len as usize,
+            }))
     }
     pub fn poll_cq_batch(&mut self, qpn: u32, max: usize) -> Result<Vec<WorkCompletion>, Status> {
         Ok(self
@@ -324,18 +395,22 @@ impl Verbs {
             Some((mr.lkey(), r))
         };
         let receive = matches!(wr.opcode, Opcode::Send | Opcode::RdmaWriteWithImm);
-        if receive {
+        let posted = if receive {
             if lane.qp.cq.full() {
                 return Err(Status::QueueFull);
             }
-            let p = lane.posted.front().ok_or(Status::ReceiverNotReady)?;
-            if wr.opcode == Opcode::Send {
-                if n > p.capacity {
-                    return Err(Status::LocalLengthErr);
+            Some(lane.posted.consume(|p| {
+                if wr.opcode == Opcode::Send {
+                    if n > p.capacity {
+                        return Err(Status::LocalLengthErr);
+                    }
+                    self.memory.scatter(&p.list, payload)?;
                 }
-                self.memory.scatter(&p.list, payload)?;
-            }
-        }
+                Ok(())
+            })?)
+        } else {
+            None
+        };
         if let Some((key, r)) = target {
             // One server owns all QPs and the registry. The exclusive borrow
             // spans read, comparison and store, including across different QPs.
@@ -350,7 +425,7 @@ impl Verbs {
             }
             data.copy_from_slice(payload);
         }
-        if let Some(p) = lane.posted.pop_front_if(|_| receive) {
+        if let Some(p) = posted {
             lane.qp.cq.push(WorkCompletion {
                 id: p.id,
                 opcode: Opcode::Recv,
@@ -505,5 +580,83 @@ mod boundary_tests {
         assert_eq!(v.memory.gather(&[sg]).unwrap(), [99]);
         v.close(q).unwrap();
         v.deregister(mr.rkey).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod srq_tests {
+    use super::*;
+
+    #[test]
+    fn across_qps_preserves_pins_receive_identity_and_completion_ownership() {
+        let mut v = Verbs::default();
+        let a = v.register(8, Access::ALL).unwrap().rkey;
+        let b = v.register(8, Access::ALL).unwrap().rkey;
+        let srq = v.create_srq(2, 2).unwrap();
+        let x = v.open_srq(srq).unwrap();
+        let y = v.open_srq(srq).unwrap();
+        let first = v.receive_sge(a, 0, 2).unwrap();
+        let second = v.receive_sge(b, 0, 4).unwrap();
+        assert_eq!(v.post_receive(x, 9, vec![first]), Err(Status::InvalidState));
+        assert_eq!(
+            v.post_recv_batch(y, &[(7, first)]),
+            Err(Status::InvalidState)
+        );
+        v.post_srq_receive(srq, 100, vec![first, second]).unwrap();
+        v.post_srq_receive(srq, 101, vec![second]).unwrap();
+        assert_eq!(
+            v.post_srq_receive(srq, 102, vec![first]),
+            Err(Status::QueueFull)
+        );
+        assert_eq!(v.destroy_srq(srq), Err(Status::InvalidState));
+        assert_eq!(v.deregister(b), Err(Status::InvalidState));
+        assert_eq!(v.flush_receives(x), Ok(0));
+        assert_eq!(v.allocated().3, 2);
+        let mut wr = v.memory.resolve(a).unwrap().request(0, Opcode::Send, 7);
+        assert_eq!(v.execute(x, wr, b"toolong"), Err(Status::LocalLengthErr));
+        assert_eq!(v.poll_srq_limit(srq), Ok(false));
+        wr.len = 5;
+        v.execute(y, wr, b"hello").unwrap();
+        assert_eq!(v.memory.gather(&[first, second]).unwrap(), b"hello\0");
+        assert_eq!(v.poll_srq_limit(srq), Ok(true));
+        assert_eq!(v.poll_srq_limit(srq), Ok(false));
+        assert_eq!(v.poll(x), Err(Status::ReceiverNotReady));
+        assert_eq!(v.poll(y).unwrap().id, 100);
+        v.modify_srq(srq, 1).unwrap();
+        wr.opcode = Opcode::RdmaWriteWithImm;
+        wr.immediate = 42;
+        assert_eq!(v.execute(x, wr, b"write"), Err(Status::RemAccessErr));
+        assert_eq!(v.allocated().3, 1);
+        wr.rkey = a;
+        v.execute(x, wr, b"write").unwrap();
+        let wc = v.poll(x).unwrap();
+        assert_eq!((wc.id, wc.immediate), (101, Some(42)));
+        assert_eq!(v.memory.gather(&[second]).unwrap(), b"llo\0");
+        assert_eq!(v.poll_srq_limit(srq), Ok(true));
+        assert_eq!(v.execute(y, wr, b"write"), Err(Status::ReceiverNotReady));
+        v.post_srq_receive(srq, 104, vec![first]).unwrap();
+        v.close(y).unwrap();
+        assert_eq!(v.destroy_srq(srq), Err(Status::InvalidState));
+        v.close(x).unwrap();
+        assert_eq!(v.deregister(a), Err(Status::InvalidState));
+        v.destroy_srq(srq).unwrap();
+        assert_eq!(v.open_srq(srq), Err(Status::InvalidState));
+        v.deregister(a).unwrap();
+        v.deregister(b).unwrap();
+        assert_eq!(v.allocated(), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn flush_unpins_only_private_receives() {
+        let mut v = Verbs::default();
+        let key = v.register(2, Access::ALL).unwrap().rkey;
+        let sg = v.receive_sge(key, 0, 2).unwrap();
+        let qp = v.open().unwrap();
+        v.post_recv_batch(qp, &[(11, sg), (12, sg)]).unwrap();
+        assert_eq!(v.deregister(key), Err(Status::InvalidState));
+        assert_eq!(v.flush_receives(qp), Ok(2));
+        assert_eq!(v.flush_receives(qp), Ok(0));
+        v.deregister(key).unwrap();
+        v.close(qp).unwrap();
     }
 }

@@ -35,7 +35,7 @@ fn run(
     mut io: impl Transport,
     jobs: Receiver<Job>,
     epoch: u64,
-    config: Config,
+    config: CcMode,
     observer: Observer,
 ) -> io::Result<Stats> {
     let mut lanes = HashMap::from([0, HEART].map(|id| (id, Lane::new(observer.open(id, config)))));
@@ -227,12 +227,29 @@ impl Drop for Shared {
 #[derive(Clone)]
 pub struct Client(Arc<Shared>);
 
+fn encode_receive(mut p: Vec<u8>, id: u64, sg: &[RemoteSge]) -> Result<Vec<u8>> {
+    if !(1..=MAX_SGE).contains(&sg.len()) {
+        return Err(Status::LocalLengthErr.into());
+    }
+    p.extend_from_slice(&id.to_be_bytes());
+    for s in sg {
+        p.extend_from_slice(&s.rkey.to_be_bytes());
+        p.extend_from_slice(&s.offset.to_be_bytes());
+        p.extend_from_slice(&s.len.to_be_bytes());
+    }
+    Ok(p)
+}
+
 impl Client {
     pub fn connect(io: impl Transport + 'static) -> io::Result<Self> {
         Self::connect_with(io, Config::default())
     }
 
     pub fn connect_with(io: impl Transport + 'static, config: Config) -> io::Result<Self> {
+        Self::connect_mode(io, config.into())
+    }
+
+    pub fn connect_mode(io: impl Transport + 'static, config: CcMode) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -334,8 +351,65 @@ impl Client {
         self.call(0, p)?;
         Ok(())
     }
+    /// The returned number belongs to this session. A shared pool may be
+    /// provisioned before any QP is attached.
+    pub fn create_srq(&self, depth: u32, limit: u32) -> Result<u32> {
+        let mut p = vec![CREATE_SRQ];
+        p.extend_from_slice(&depth.to_be_bytes());
+        p.extend_from_slice(&limit.to_be_bytes());
+        let r = self.call(0, p)?;
+        if r.len() != 5 || word(&r, 1) == 0 {
+            return Err(Error::from(ErrorKind::InvalidData).into());
+        }
+        Ok(word(&r, 1))
+    }
+
+    pub fn post_srq_receive(&self, srq: u32, id: u64, sg: &[RemoteSge]) -> Result<()> {
+        let mut p = vec![POST_SRQ];
+        p.extend_from_slice(&srq.to_be_bytes());
+        self.call(0, encode_receive(p, id, sg)?)?;
+        Ok(())
+    }
+
+    pub fn modify_srq(&self, srq: u32, limit: u32) -> Result<()> {
+        let mut p = vec![MODIFY_SRQ];
+        p.extend_from_slice(&srq.to_be_bytes());
+        p.extend_from_slice(&limit.to_be_bytes());
+        self.call(0, p)?;
+        Ok(())
+    }
+
+    /// Consume one pending edge triggered by a successful dequeue.
+    pub fn poll_srq_limit(&self, srq: u32) -> Result<bool> {
+        let mut p = vec![POLL_SRQ_LIMIT];
+        p.extend_from_slice(&srq.to_be_bytes());
+        match self.call(0, p)?.as_slice() {
+            [0, fired @ 0..=1] => Ok(*fired != 0),
+            _ => Err(Error::from(ErrorKind::InvalidData).into()),
+        }
+    }
+
+    /// Requires all attached QPs to be closed. Remaining receives unpin
+    /// their MRs together with removal of the queue.
+    pub fn destroy_srq(&self, srq: u32) -> Result<()> {
+        let mut p = vec![DESTROY_SRQ];
+        p.extend_from_slice(&srq.to_be_bytes());
+        self.call(0, p)?;
+        Ok(())
+    }
+
+    pub fn open_srq(&self, srq: u32) -> Result<Queue> {
+        let mut p = vec![OPEN];
+        p.extend_from_slice(&srq.to_be_bytes());
+        self.open_queue(p)
+    }
+
     pub fn open(&self) -> Result<Queue> {
-        let r = self.call(0, vec![OPEN])?;
+        self.open_queue(vec![OPEN])
+    }
+
+    fn open_queue(&self, p: Vec<u8>) -> Result<Queue> {
+        let r = self.call(0, p)?;
         if r.len() != 5 {
             return Err(Error::from(ErrorKind::InvalidData).into());
         }
@@ -404,18 +478,17 @@ impl Queue {
         self.client.call(self.id, p)
     }
     pub fn post_receive(&mut self, id: u64, sg: &[RemoteSge]) -> Result<()> {
-        if !(1..=MAX_SGE).contains(&sg.len()) {
-            return Err(Status::LocalLengthErr.into());
-        }
-        let mut p = vec![POST];
-        p.extend_from_slice(&id.to_be_bytes());
-        for s in sg {
-            p.extend_from_slice(&s.rkey.to_be_bytes());
-            p.extend_from_slice(&s.offset.to_be_bytes());
-            p.extend_from_slice(&s.len.to_be_bytes());
-        }
-        self.call(p)?;
+        self.call(encode_receive(vec![POST], id, sg)?)?;
         Ok(())
+    }
+
+    /// Discard only private, unconsumed receives. Already published WCs
+    /// remain available. Shared pools keep serving other attached QPs.
+    pub fn flush_receives(&mut self) -> Result<usize> {
+        match self.call(vec![FLUSH_RECV])?.as_slice() {
+            [0, n] if (*n as usize) <= DEPTH => Ok(*n as usize),
+            _ => Err(Error::from(ErrorKind::InvalidData).into()),
+        }
     }
     pub fn poll_receive(&mut self) -> Result<WorkCompletion> {
         let r = self.call(vec![POLL])?;
@@ -502,6 +575,18 @@ impl Queue {
         wrs: &[WorkRequest],
         depth: usize,
     ) -> io::Result<Vec<TimedCompletion>> {
+        self.post_send_traced(memory, wrs, depth, |_| {})
+    }
+
+    /// Like post_send_sliding. The observer runs after each wire result is
+    /// scattered in order. Local validation failures have no wire timestamp.
+    pub fn post_send_traced(
+        &mut self,
+        memory: &mut Registry,
+        wrs: &[WorkRequest],
+        depth: usize,
+        mut completed: impl FnMut(&TimedCompletion),
+    ) -> io::Result<Vec<TimedCompletion>> {
         if !(1..=MAX_INFLIGHT).contains(&depth) {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -545,6 +630,7 @@ impl Queue {
                     completion: completion(wr, status(result)?),
                     elapsed: sent.elapsed(),
                 };
+                completed(&out[i]);
             }
         }
         Ok(out)

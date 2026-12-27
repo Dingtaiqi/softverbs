@@ -18,6 +18,7 @@ typedef uint64_t sv_mr;
 typedef uint64_t sv_cq;
 typedef uint64_t sv_qp;
 typedef uint64_t sv_comp_channel;
+typedef uint64_t sv_srq;
 
 #define SV_ABI_VERSION UINT32_C(1)
 #define SV_MAX_BATCH 64
@@ -100,7 +101,9 @@ int32_t sv_close(sv_context ctx);
  * SRD2's existing heartbeat and operation timeouts once connected.
  * Use matching SV_NO_CC settings at both ends for a fixed-window run. */
 enum sv_backend { SV_SHM = 1, SV_UDP = 2, SV_RIO = 3, SV_TCP = 4 };
-enum sv_transport_flags { SV_PRIVATE = 1, SV_NO_CC = 2 };
+/* Default V4 gradient. Select the same mode on both peers. SV_CC_V5
+ * and SV_NO_CC are mutually exclusive. */
+enum sv_transport_flags { SV_PRIVATE = 1, SV_NO_CC = 2, SV_CC_V5 = 4 };
 typedef struct sv_transport {
     uint32_t backend, flags;
     uint8_t local_ipv4[4], peer_ipv4[4];
@@ -195,6 +198,51 @@ int32_t sv_post_recvv(sv_context ctx, sv_qp qp, uint64_t wr_id,
  * sv_close also supports forced teardown and discards outstanding work. */
 int32_t sv_poll_cq(sv_context ctx, sv_cq cq, sv_wc *out, uint32_t capacity, uint32_t *count);
 int32_t sv_wait_cq(sv_context ctx, sv_cq cq, uint32_t timeout_ms, sv_wc *out);
+
+/* V5 additive entry points. An SRQ has 1..64 slots. Post SV_RECV
+ * descriptors as for sv_post_recv. A bound QP cannot post private receives.
+ * All QPs in this session sharing the SRQ consume from one FIFO. A failed
+ * send leaves the head intact. Each successful receive appears on its
+ * consuming QP's receive CQ with that QP's handle. Destroy all attached
+ * QPs before destroying an SRQ. Unconsumed buffers are then unpinned.
+ *
+ * A dequeue from >= limit to < limit fires one event and disarms it.
+ * Limit 0 disables notification. Re-arm with sv_modify_srq. The event
+ * survives a later re-arm and is consumed by sv_wait_srq_event. Destroy
+ * or close wakes waiters with SV_INVALID_HANDLE. Both V5 waits use 0 to
+ * poll and UINT32_MAX for no deadline. */
+int32_t sv_create_srq(sv_context ctx, uint32_t depth, uint32_t limit, sv_srq *out);
+int32_t sv_create_qp_srq(sv_context ctx, sv_cq tx, sv_cq rx, sv_srq srq, sv_qp *out);
+int32_t sv_post_srq_recv(sv_context ctx, sv_srq srq, const sv_wr *wr);
+int32_t sv_modify_srq(sv_context ctx, sv_srq srq, uint32_t limit);
+int32_t sv_wait_srq_event(sv_context ctx, sv_srq srq, uint32_t timeout_ms);
+int32_t sv_destroy_srq(sv_context ctx, sv_srq srq);
+
+/* Same list and depth bounds as sv_post_send_sliding. Return after
+ * descriptor copy, validation and CQ admission. A session worker completes
+ * the batch. Other session mutations serialize behind it. Poll and event
+ * waits proceed independently. An accepted batch is joined at sv_close.
+ * On SV_IO reconcile effects with the peer and close this session. */
+int32_t sv_post_send_async(sv_context ctx, sv_qp qp, const sv_wr *wrs,
+                           uint32_t count, uint32_t depth);
+
+/* Capacities are 1..4096. Poll drains directly into the supplied array.
+ * Wait sleeps until the first event, then drains available events in order.
+ * Each returned event still needs one sv_ack_cq_events on its own CQ.
+ * A timeout leaves both the count and the array unchanged. */
+typedef struct sv_cq_event { sv_cq cq; uint64_t cookie; } sv_cq_event;
+int32_t sv_poll_cq_batch(sv_context ctx, sv_cq cq, sv_wc *out, uint32_t capacity,
+                         uint32_t *count);
+int32_t sv_wait_cq_events(sv_context ctx, sv_comp_channel channel, uint32_t timeout_ms,
+                          sv_cq_event *out, uint32_t capacity, uint32_t *count);
+
+/* JSON with session counts, active CQ/channel counters, async retirement
+ * and wire metrics. A failed submission retains a terminal SV_IO snapshot
+ * until close. A lost peer leaves the remote effects indeterminate.
+ * Query bytes including NUL via NULL and zero, or use SV_TRACE_CAPACITY.
+ * Capacity 1..4096, SV_LOCAL_LENGTH on a short buffer. */
+#define SV_TRACE_CAPACITY 4096
+int32_t sv_get_trace_json(sv_context ctx, char *out, uint32_t capacity, uint32_t *bytes);
 
 #ifdef __cplusplus
 }

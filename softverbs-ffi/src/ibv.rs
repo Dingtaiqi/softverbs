@@ -3,6 +3,7 @@
 //! without dereferencing foreign handles. No process-global lock is held
 //! across a network operation or wait.
 mod completions;
+mod shared;
 mod submit;
 mod types;
 use crate::{
@@ -100,7 +101,11 @@ struct Pair {
     signal: bool,
     dest: u32,
     queue: Queue,
+    srq: Option<usize>,
     posted: VecDeque<submit::Receive>,
+    // A CQ can be smaller than the private RQ. Keep flushed IDs until
+    // enough WC slots have been polled, without pinning the buffers.
+    flushed: VecDeque<u64>,
 }
 struct State {
     public: Box<Context>,
@@ -112,6 +117,7 @@ struct State {
     channels: HashMap<usize, Notifications>,
     cqs: HashMap<usize, CompletionQueue>,
     qps: HashMap<usize, Pair>,
+    srqs: HashMap<usize, shared::Pool>,
     mrs: HashMap<usize, Region>,
 }
 // SAFETY: raw pointers in the public projections are immutable object
@@ -148,6 +154,12 @@ impl State {
         }
         for q in self.qps.values_mut() {
             q.posted.clear();
+            q.flushed.clear();
+            q.header.state = 6;
+        }
+        for pool in self.srqs.values_mut() {
+            pool.limit.stop(IO);
+            pool.posted.clear();
         }
     }
 }
@@ -263,6 +275,7 @@ fn open(params: &Params) -> Result<Ptr> {
         channels: HashMap::new(),
         cqs: HashMap::new(),
         qps: HashMap::new(),
+        srqs: HashMap::new(),
         mrs: HashMap::new(),
     }));
     track(&owner, address);
@@ -293,6 +306,7 @@ extern "C" fn ibv_close_device(ctx: Ptr) -> i32 {
                 || !s.channels.is_empty()
                 || !s.cqs.is_empty()
                 || !s.qps.is_empty()
+                || !s.srqs.is_empty()
                 || !s.mrs.is_empty()
             {
                 return Err(BUSY);
@@ -335,6 +349,7 @@ extern "C" fn ibv_dealloc_pd(pd: Ptr) -> i32 {
         with(pd, |_, s| {
             if s.mrs.values().any(|r| r.header.pd == pd)
                 || s.qps.values().any(|q| q.header.pd == pd)
+                || s.srqs.values().any(|q| q.header.pd == pd)
             {
                 return Err(BUSY);
             }
@@ -424,16 +439,25 @@ unsafe extern "C" fn ibv_create_qp(pd: Ptr, init: *const Init) -> Ptr {
             // SAFETY: descriptor and all non-reserved fields are initialized.
             let a = &unsafe { input(init, 1, 1)? }[0];
             let context = s.pds.get(&(pd as usize)).ok_or(HANDLE)?.context;
-            if !a.srq.is_null()
-                || a.kind != 2
+            let srq = (!a.srq.is_null()).then_some(a.srq as usize);
+            let remote = srq
+                .map(|k| {
+                    let pool = s.srqs.get(&k).ok_or(HANDLE)?;
+                    if pool.header.pd != pd {
+                        return Err(ARG);
+                    }
+                    Ok(pool.remote)
+                })
+                .transpose()?;
+            if a.kind != 2
                 || a.cap.inline != 0
                 || a.cap.send > DEPTH as u32
                 || a.cap.recv > DEPTH as u32
                 || a.cap.send_sge > MAX_SGE as u32
                 || a.cap.recv_sge > MAX_SGE as u32
-                || (a.cap.send == 0 && a.cap.recv == 0)
+                || (srq.is_none() && a.cap.send == 0 && a.cap.recv == 0)
                 || (a.cap.send > 0 && a.cap.send_sge == 0)
-                || (a.cap.recv > 0 && a.cap.recv_sge == 0)
+                || (srq.is_none() && a.cap.recv > 0 && a.cap.recv_sge == 0)
                 || !s.cqs.contains_key(&(a.tx as usize))
                 || !s.cqs.contains_key(&(a.rx as usize))
             {
@@ -452,7 +476,12 @@ unsafe extern "C" fn ibv_create_qp(pd: Ptr, init: *const Init) -> Ptr {
                 kind: 2,
             });
             let addr = data(&*header);
-            let queue = s.live()?.open().map_err(fault)?;
+            let client = s.live()?;
+            let queue = match remote {
+                Some(id) => client.open_srq(id),
+                None => client.open(),
+            }
+            .map_err(fault)?;
             s.qps.insert(
                 addr as usize,
                 Pair {
@@ -461,6 +490,8 @@ unsafe extern "C" fn ibv_create_qp(pd: Ptr, init: *const Init) -> Ptr {
                     signal: a.sq_sig_all != 0,
                     dest: number,
                     queue,
+                    srq,
+                    flushed: VecDeque::new(),
                     posted: VecDeque::new(),
                 },
             );
@@ -480,20 +511,43 @@ unsafe extern "C" fn ibv_modify_qp(qp: Ptr, attr: *const Attr, mask: i32) -> i32
             let a = &unsafe { input(attr, 1, 1)? }[0];
             if mask == 0
                 || mask & !(1 | DEST) != 0
-                || (mask & 1 != 0 && !(1..=3).contains(&a.state))
+                || (mask & 1 != 0 && !matches!(a.state, 0..=3 | 6))
                 || (mask & DEST != 0 && !s.qps.values().any(|q| q.header.num == a.dest))
             {
                 return Err(ARG);
             }
             let q = s.qps.get_mut(&(qp as usize)).ok_or(HANDLE)?;
             if mask & 1 != 0 {
-                if a.state != q.header.state && a.state != q.header.state + 1 && a.state != 1 {
-                    return Err(ARG);
+                let old = q.header.state;
+                if old != a.state {
+                    // Older clients open in RTS and request INIT to set a destination.
+                    match (old, a.state) {
+                        (0..=3, 6) => {
+                            if q.srq.is_none() {
+                                let count = q.queue.flush_receives().map_err(fault)?;
+                                if count != q.posted.len() {
+                                    return Err(IO);
+                                }
+                                q.flushed.extend(q.posted.drain(..).map(|r| r.id));
+                                q.publish_flushes(&s.cqs[&(q.header.rx as usize)].cq)?;
+                            }
+                        }
+                        (6, 0) => {
+                            if !q.flushed.is_empty()
+                                || s.cqs
+                                    .values()
+                                    .any(|c| c.cq.contains(u64::from(q.header.num)))
+                            {
+                                return Err(BUSY);
+                            }
+                            q.dest = q.header.num;
+                        }
+                        (2 | 3, 1) if !q.posted.is_empty() => return Err(BUSY),
+                        (0 | 2 | 3, 1) | (1, 2) | (2, 3) => {}
+                        _ => return Err(ARG),
+                    }
+                    q.header.state = a.state;
                 }
-                if a.state == 1 && !q.posted.is_empty() {
-                    return Err(BUSY);
-                }
-                q.header.state = a.state;
             }
             if mask & DEST != 0 {
                 q.dest = a.dest;
@@ -510,6 +564,7 @@ extern "C" fn ibv_destroy_qp(qp: Ptr) -> i32 {
             let q = s.qps.get_mut(&(qp as usize)).ok_or(HANDLE)?;
             if !s.failed {
                 if !q.posted.is_empty()
+                    || !q.flushed.is_empty()
                     || s.cqs
                         .values()
                         .any(|cq| cq.cq.contains(u64::from(q.header.num)))

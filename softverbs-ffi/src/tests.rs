@@ -354,3 +354,157 @@ fn close_channel_and_retire_session_wake_all_event_consumers() {
         }
     }
 }
+
+// Pause the first data reply so admission and transport completion cannot
+// accidentally coincide. The caller may reuse the WR array after admission.
+struct Gate {
+    channel: Channel,
+    armed: Arc<AtomicBool>,
+    blocked: std::sync::mpsc::SyncSender<()>,
+    allow: std::sync::mpsc::Receiver<bool>,
+}
+
+impl Transport for Gate {
+    fn transmit(&mut self, p: &[u8]) -> io::Result<()> {
+        if p[16..20] == 1u32.to_be_bytes() && self.armed.swap(false, Ordering::AcqRel) {
+            self.blocked.send(()).unwrap();
+            if !self.allow.recv_timeout(Duration::from_secs(4)).unwrap() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+        }
+        self.channel.transmit(p)
+    }
+    fn receive(&mut self, p: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.channel.receive(p, timeout)
+    }
+}
+
+fn deferred(fail: bool) {
+    let name = format!("v5_deferred_{}_{}", std::process::id(), fail);
+    let armed = Arc::new(AtomicBool::new(false));
+    let (blocked, hit) = std::sync::mpsc::sync_channel(1);
+    let (resume, allow) = std::sync::mpsc::sync_channel(1);
+    let gate = Gate {
+        channel: Channel::create(&name).unwrap(),
+        armed: armed.clone(),
+        blocked,
+        allow,
+    };
+    let server = thread::spawn(move || v2::serve(gate, Access::ALL));
+    let c = session::open(Some(&name)).unwrap();
+    let (qp, cq, ch, srq, src, peer) = session::with(c, |s, r| {
+        let ch = r.create_channel(s)?;
+        let cq = s.create_cq_ex(r, 64, Some((ch, 9)))?;
+        let srq = s.create_srq(r, 4, 1)?;
+        let src = s.register(16, Access::ALL, false)?;
+        let peer = s.register(16, Access::ALL, true)?;
+        let qp = s.create_qp(r, cq, cq)?;
+        let _attached = s.create_qp_with(r, cq, cq, Some(srq))?;
+        let recv = Wr {
+            opcode: 2,
+            remote_mr: peer,
+            len: 4,
+            ..Wr::default()
+        };
+        s.recv(qp, &[recv; 2])?;
+        s.post_srq(srq, &recv)?;
+        Ok((qp, cq, ch, srq, src, peer))
+    })
+    .unwrap();
+    let channel = session::channel(c, ch).unwrap();
+    let consumer = session::cq(c, cq).unwrap();
+    let limit = session::limit(c, srq).unwrap();
+    assert_eq!(sv_req_notify_cq(c, cq), 0);
+    let mut work = [Wr {
+        opcode: 3,
+        local_mr: src,
+        remote_mr: peer,
+        len: 8,
+        ..Wr::default()
+    }; 8];
+    armed.store(true, Ordering::Release);
+    // SAFETY: the complete stack array stays initialized up to admission.
+    assert_eq!(unsafe { sv_post_send_async(c, qp, work.as_ptr(), 8, 8) }, 0);
+    work.fill(Wr::default());
+    hit.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(consumer.poll(8).unwrap().len(), 0);
+    assert_eq!(channel.get(0), Err(TIMEOUT));
+    assert_eq!(sv_wait_srq_event(c, srq, 0), TIMEOUT);
+    if fail {
+        resume.send(false).unwrap();
+        assert_eq!(consumer.wait(5000).unwrap_err(), IO);
+        assert_eq!(channel.get(1000), Err(IO));
+        assert_eq!(limit.wait(1000), Err(IO));
+        let trace = session::trace(c).unwrap();
+        for value in [
+            r#""error":-4"#,
+            r#""qps":0"#,
+            r#""srqs":0"#,
+            r#""mrs":0"#,
+            r#""async_admitted":8"#,
+            r#""async_completed":0"#,
+            r#""async_aborted":8"#,
+            r#""retired_receives":3"#,
+        ] {
+            assert!(trace.contains(value), "{trace}");
+        }
+        assert_eq!(sv_close(c), 0);
+        assert!(server.join().unwrap().is_err());
+    } else {
+        let close = thread::spawn(move || sv_close(c));
+        resume.send(true).unwrap();
+        assert_eq!(close.join().unwrap(), 0);
+        let stats = server.join().unwrap().unwrap();
+        assert_eq!(stats.remaining, (0, 0, 0, 0, 0));
+        assert_eq!(stats.operations, 8);
+        assert_eq!(limit.wait(1000), Err(HANDLE));
+    }
+    assert_eq!(session::trace(c), Err(HANDLE));
+    let _reused = Channel::create(&name).unwrap();
+}
+
+#[test]
+fn close_joins_admitted_async_work_and_drains_remote_resources() {
+    deferred(false);
+}
+
+#[test]
+fn forced_disconnect_accounts_for_every_admitted_wr_and_receive() {
+    deferred(true);
+}
+
+#[test]
+fn v5_batch_shape_rejections_leave_outputs_and_channel_credits_intact() {
+    let (ctx, cq, qp, wr) = setup();
+    let mut output = [Wc::default(); 2];
+    let mut count = 91;
+    // SAFETY: invalid shapes are rejected before the output is accessed.
+    unsafe {
+        assert_eq!(sv_post_send_async(ctx, qp, &wr, 1, 33), ARG);
+        assert_eq!(sv_post_send_async(ctx, qp, &wr, 0, 1), ARG);
+        assert_eq!(sv_post_send_async(ctx, 0, &wr, 1, 1), HANDLE);
+        assert_eq!(sv_post_send_async(ctx, qp, &wr, 1, 1), 0);
+        assert_eq!(
+            sv_poll_cq_batch(ctx, cq, output.as_mut_ptr(), 0, &mut count),
+            ARG
+        );
+        assert_eq!(
+            sv_poll_cq_batch(ctx, cq, output.as_mut_ptr(), 1, output.as_mut_ptr().cast()),
+            ARG
+        );
+        assert_eq!(
+            sv_poll_cq_batch(ctx, cq, output.as_mut_ptr(), 4097, &mut count),
+            ARG
+        );
+        assert_eq!(count, 91);
+        let trace = session::trace(ctx).unwrap();
+        assert!(trace.contains(r#""async_completed":1"#), "{trace}");
+        assert_eq!(
+            sv_poll_cq_batch(ctx, cq, output.as_mut_ptr(), 2, &mut count),
+            0
+        );
+        assert_eq!(count, 1);
+        assert_eq!(output[0].qp, qp);
+    }
+    assert_eq!(sv_close(ctx), 0);
+}

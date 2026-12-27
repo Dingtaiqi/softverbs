@@ -13,6 +13,12 @@ pub(super) const PING: u8 = 13;
 pub(super) const BATCH: u8 = 16;
 pub(super) const POST_BATCH: u8 = 17;
 pub(super) const POLL_BATCH: u8 = 18;
+pub(super) const CREATE_SRQ: u8 = 19;
+pub(super) const POST_SRQ: u8 = 20;
+pub(super) const MODIFY_SRQ: u8 = 21;
+pub(super) const DESTROY_SRQ: u8 = 22;
+pub(super) const POLL_SRQ_LIMIT: u8 = 23;
+pub(super) const FLUSH_RECV: u8 = 24;
 pub(super) const MAX_MESSAGE: usize = MAX_TRANSFER + 64;
 
 #[derive(Clone, Copy)]
@@ -133,8 +139,20 @@ fn data_request(p: &[u8]) -> StdResult<(WorkRequest, &[u8]), Status> {
     ))
 }
 
+fn receive_list(v: &Verbs, bytes: &[u8]) -> StdResult<Vec<Sge>, Status> {
+    if !(16..=16 * MAX_SGE).contains(&bytes.len()) || !bytes.len().is_multiple_of(16) {
+        return Err(Status::LocalLengthErr);
+    }
+    bytes
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|entry| v.receive_sge(word(entry, 0), long(entry, 4), word(entry, 12)))
+        .collect()
+}
+
 struct Server {
-    config: Config,
+    config: CcMode,
     observer: Observer,
     verbs: Verbs,
     access: Access,
@@ -194,8 +212,12 @@ impl Server {
             (HEART, PING) if n == 1 => {
                 self.stats.heartbeats += 1;
             }
-            (0, OPEN) if n == 1 => {
-                let id = v.open()?;
+            (0, OPEN) if n == 1 || n == 5 => {
+                let id = if n == 1 {
+                    v.open()?
+                } else {
+                    v.open_srq(word(p, 1))?
+                };
                 self.lanes
                     .insert(id, Lane::new(self.observer.open(id, self.config)));
                 answer.extend_from_slice(&id.to_be_bytes());
@@ -215,12 +237,21 @@ impl Server {
                 answer.extend_from_slice(&mr.rkey.to_be_bytes());
             }
             (0, REMOVE) if n == 5 => v.deregister(word(p, 1))?,
+            (0, CREATE_SRQ) if n == 9 => {
+                let srq = v.create_srq(word(p, 1), word(p, 5))?;
+                answer.extend_from_slice(&srq.to_be_bytes());
+            }
+            (0, POST_SRQ) if n >= 13 => {
+                let sg = receive_list(v, &p[13..])?;
+                v.post_srq_receive(word(p, 1), long(p, 5), sg)?;
+            }
+            (0, MODIFY_SRQ) if n == 9 => v.modify_srq(word(p, 1), word(p, 5))?,
+            (0, DESTROY_SRQ) if n == 5 => v.destroy_srq(word(p, 1))?,
+            (0, POLL_SRQ_LIMIT) if n == 5 => answer.push(v.poll_srq_limit(word(p, 1))? as u8),
             (0 | HEART, _) => return Err(Status::BadOpcode),
+            (_, FLUSH_RECV) if n == 1 => answer.push(v.flush_receives(qp)? as u8),
             (_, POST) if (25..=9 + 16 * MAX_SGE).contains(&n) && (n - 9).is_multiple_of(16) => {
-                let mut sg = Vec::new();
-                for entry in p[9..].as_chunks::<16>().0 {
-                    sg.push(v.receive_sge(word(entry, 0), long(entry, 4), word(entry, 12))?);
-                }
+                let sg = receive_list(v, &p[9..])?;
                 v.post_receive(qp, long(p, 1), sg)?;
             }
             (_, POLL) if n == 1 => {
@@ -277,9 +308,22 @@ pub fn serve_with(io: impl Transport, access: Access, config: Config) -> io::Res
 
 /// Serve one connection while a caller retains a clone of its observer.
 pub fn serve_observed(
-    mut io: impl Transport,
+    io: impl Transport,
     access: Access,
     config: Config,
+    observer: Observer,
+) -> io::Result<Stats> {
+    serve_observed_mode(io, access, config.into(), observer)
+}
+
+pub fn serve_mode(io: impl Transport, access: Access, mode: CcMode) -> io::Result<Stats> {
+    serve_observed_mode(io, access, mode, Observer::default())
+}
+
+pub fn serve_observed_mode(
+    mut io: impl Transport,
+    access: Access,
+    config: CcMode,
     observer: Observer,
 ) -> io::Result<Stats> {
     observer.claim()?;
@@ -381,7 +425,7 @@ mod tests {
     #[test]
     fn reject_bad_tail_or_unbounded_reply_before_mutation() {
         let mut server = Server {
-            config: Config::default(),
+            config: CcMode::default(),
             observer: Observer::default(),
             verbs: Verbs::default(),
             access: Access::ALL,

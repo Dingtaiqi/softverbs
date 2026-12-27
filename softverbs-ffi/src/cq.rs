@@ -12,6 +12,8 @@ use std::{
 struct State {
     pending: VecDeque<Wc>,
     error: Option<i32>,
+    published: u64,
+    batches: u64,
 }
 
 pub(crate) struct Cq {
@@ -73,6 +75,9 @@ impl Cq {
         let mut state = self.state.lock().unwrap();
         let before = state.pending.len();
         state.pending.extend(batch);
+        state.published = state
+            .published
+            .saturating_add((state.pending.len() - before) as u64);
         debug_assert!(state.pending.len() <= self.depth);
         if state.pending.len() != before
             && let Some(b) = &self.binding
@@ -90,6 +95,26 @@ impl Cq {
         }
         let n = state.pending.len().min(capacity);
         Ok(state.pending.drain(..n).collect())
+    }
+
+    pub fn counters(&self) -> (usize, u64, u64) {
+        let state = self.state.lock().unwrap();
+        (state.pending.len(), state.published, state.batches)
+    }
+
+    /// Drain directly into the caller's (possibly uninitialized) WC array,
+    /// with one lock acquisition and no intermediate allocation.
+    pub fn poll_into(&self, out: &mut [std::mem::MaybeUninit<Wc>]) -> Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(code) = state.error {
+            return Err(code);
+        }
+        let n = state.pending.len().min(out.len());
+        for (slot, wc) in out.iter_mut().zip(state.pending.drain(..n)) {
+            slot.write(wc);
+        }
+        state.batches = state.batches.saturating_add(1);
+        Ok(n)
     }
 
     pub fn wait(&self, timeout_ms: u32) -> Result<Wc> {

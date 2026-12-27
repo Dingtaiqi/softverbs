@@ -28,6 +28,24 @@ pub(super) struct Mr {
     pub rkey: u32,
 }
 #[repr(C)]
+pub(super) struct SrqHeader {
+    pub context: Ptr,
+    pub user: Ptr,
+    pub pd: Ptr,
+    pub handle: u32,
+}
+#[repr(C)]
+pub(super) struct SrqAttr {
+    pub depth: u32,
+    pub sge: u32,
+    pub limit: u32,
+}
+#[repr(C)]
+pub(super) struct SrqInit {
+    pub user: Ptr,
+    pub attr: SrqAttr,
+}
+#[repr(C)]
 pub(super) struct ChannelHeader {
     pub context: Ptr,
     pub fd: i32,
@@ -141,6 +159,8 @@ pub(super) struct Completion {
 const _: () = {
     use std::mem::offset_of;
     assert!(size_of::<Ptr>() == 8);
+    assert!(size_of::<SrqHeader>() == 32 && offset_of!(SrqHeader, pd) == 16);
+    assert!(size_of::<SrqInit>() == 24 && size_of::<SrqAttr>() == 12);
     assert!(size_of::<Context>() == 16 && size_of::<Pd>() == 16);
     assert!(size_of::<Mr>() == 48 && offset_of!(Mr, lkey) == 36);
     assert!(size_of::<ChannelHeader>() == 16 && size_of::<CqHeader>() == 32);

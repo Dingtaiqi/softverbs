@@ -16,12 +16,17 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-use crate::events::Channel;
+use crate::{events::Channel, srq::Limit};
+use std::{
+    sync::mpsc::{self, SyncSender},
+    thread::{self, JoinHandle},
+};
 
 #[derive(Default)]
 pub(crate) struct Resources {
     cqs: Mutex<HashMap<Id, Arc<Cq>>>,
     channels: Mutex<HashMap<Id, Arc<Channel>>>,
+    limits: Mutex<HashMap<Id, Arc<Limit>>>,
 }
 
 impl Resources {
@@ -55,14 +60,74 @@ pub fn channel(ctx: Id, id: Id) -> Result<Arc<Channel>> {
     context(ctx)?.resources.channel(id)
 }
 
+struct Submission {
+    context: Arc<Context>,
+    qp: Id,
+    wrs: Vec<Wr>,
+    depth: usize,
+    admission: SyncSender<Result<()>>,
+}
+
+struct Worker {
+    sender: SyncSender<Submission>,
+    thread: JoinHandle<()>,
+}
+
+impl Worker {
+    fn start() -> Result<Self> {
+        let (sender, tasks) = mpsc::sync_channel::<Submission>(1);
+        let thread = thread::Builder::new()
+            .name("sv-submit".into())
+            .spawn(move || {
+                while let Ok(task) = tasks.recv() {
+                    let result = task.context.run(|s, _| {
+                        s.submit(
+                            task.qp,
+                            &task.wrs,
+                            None,
+                            Some(task.depth),
+                            Some(&task.admission),
+                        )
+                    });
+                    if let Err(code) = result {
+                        // A post-admission failure is observed by CQ/event waiters.
+                        // Never replace an admission result or block on its caller.
+                        let _ = task.admission.try_send(Err(code));
+                    }
+                }
+            })
+            .map_err(|_| IO)?;
+        Ok(Self { sender, thread })
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    closed: bool,
+    worker: Option<Worker>,
+}
+
 struct Context {
     session: Mutex<Option<Session>>,
     resources: Resources,
+    progress: Mutex<Progress>,
+    terminal: Mutex<Option<String>>,
 }
 static CONTEXTS: LazyLock<Mutex<HashMap<Id, Arc<Context>>>> = LazyLock::new(Mutex::default);
 
 fn context(id: Id) -> Result<Arc<Context>> {
     CONTEXTS.lock().unwrap().get(&id).cloned().ok_or(HANDLE)
+}
+
+pub fn limit(ctx: Id, id: Id) -> Result<Arc<Limit>> {
+    context(ctx)?
+        .resources
+        .limits
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or(HANDLE)
 }
 
 pub fn cq(ctx: Id, id: Id) -> Result<Arc<Cq>> {
@@ -78,6 +143,15 @@ pub fn cq(ctx: Id, id: Id) -> Result<Arc<Cq>> {
 
 impl Context {
     fn retire(&self, reason: i32) {
+        for (_, limit) in self
+            .resources
+            .limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            limit.stop(reason);
+        }
         for (_, channel) in self
             .resources
             .channels
@@ -114,12 +188,18 @@ pub fn connect(params: &Params) -> Result<Id> {
         local: HashMap::new(),
         remote: HashMap::new(),
         qps: HashMap::new(),
+        srqs: HashMap::new(),
+        async_admitted: 0,
+        async_completed: 0,
+        mode: params.config(),
     };
     CONTEXTS.lock().unwrap().insert(
         id,
         Arc::new(Context {
             session: Mutex::new(Some(session)),
             resources: Resources::default(),
+            progress: Mutex::default(),
+            terminal: Mutex::default(),
         }),
     );
     Ok(id)
@@ -131,29 +211,92 @@ pub fn serve(name: &str, access: Access) -> Result<()> {
 
 pub fn close(id: Id) -> Result<()> {
     let ctx = CONTEXTS.lock().unwrap().remove(&id).ok_or(HANDLE)?;
+    // Stop admission before joining the worker. All accepted work runs to
+    // completion while the transport and CQ subscriptions are still live.
+    let worker = {
+        let mut progress = ctx.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.closed = true;
+        progress.worker.take()
+    };
+    let failed = worker.is_some_and(|worker| {
+        drop(worker.sender);
+        worker.thread.join().is_err()
+    });
     let mut guard = ctx.session.lock().unwrap_or_else(|e| e.into_inner());
     let session = guard.take();
     ctx.retire(HANDLE);
     drop(guard);
     if let Some(s) = session {
-        s.finish()?;
+        s.finish(HANDLE)?;
+    }
+    if failed {
+        return Err(PANIC);
     }
     Ok(())
 }
 
-pub fn with<T>(id: Id, call: impl FnOnce(&mut Session, &Resources) -> Result<T>) -> Result<T> {
-    let ctx = context(id)?;
-    let mut guard = ctx.session.lock().unwrap();
-    let session = guard.as_mut().ok_or(HANDLE)?;
-    let result = catch(|| call(session, &ctx.resources));
-    if let Err(code @ (IO | PANIC)) = result {
-        // An indeterminate transaction must never be retried in this session.
-        ctx.retire(code);
-        if let Some(session) = guard.take() {
-            let _ = session.finish();
+pub fn submit_async(ctx: Id, qp: Id, wrs: &[Wr], depth: usize) -> Result<()> {
+    let context = context(ctx)?;
+    let (admission, result) = mpsc::sync_channel(1);
+    {
+        let mut progress = context.progress.lock().unwrap();
+        if progress.closed {
+            return Err(HANDLE);
         }
+        if progress.worker.is_none() {
+            progress.worker = Some(Worker::start()?);
+        }
+        progress
+            .worker
+            .as_ref()
+            .unwrap()
+            .sender
+            .send(Submission {
+                context: context.clone(),
+                qp,
+                wrs: wrs.to_vec(),
+                depth,
+                admission,
+            })
+            .map_err(|_| IO)?;
     }
-    result
+    // The worker has validated every descriptor and reserved the required
+    // CQ capacity. Mutations to MRs and QPs remain serialized until publish.
+    result.recv().map_err(|_| IO)?
+}
+
+pub fn trace(id: Id) -> Result<String> {
+    let ctx = context(id)?;
+    let guard = ctx.session.lock().unwrap();
+    if let Some(s) = guard.as_ref() {
+        Ok(s.trace(&ctx.resources, None))
+    } else {
+        ctx.terminal.lock().unwrap().clone().ok_or(HANDLE)
+    }
+}
+
+pub fn with<T>(id: Id, call: impl FnOnce(&mut Session, &Resources) -> Result<T>) -> Result<T> {
+    context(id)?.run(call)
+}
+
+impl Context {
+    fn run<T>(&self, call: impl FnOnce(&mut Session, &Resources) -> Result<T>) -> Result<T> {
+        let mut guard = self.session.lock().unwrap();
+        let session = guard.as_mut().ok_or(HANDLE)?;
+        let result = catch(|| call(session, &self.resources));
+        if let Err(code @ (IO | PANIC)) = result {
+            // An indeterminate transaction must never be retried in this session.
+            self.retire(code);
+            if let Some(session) = guard.take() {
+                if code == IO {
+                    *self.terminal.lock().unwrap() =
+                        Some(session.trace(&self.resources, Some(code)));
+                }
+                let _ = session.finish(code);
+            }
+        }
+        result
+    }
 }
 
 fn fault(e: Fault) -> i32 {
@@ -168,6 +311,13 @@ struct Qp {
     tx: Arc<Cq>,
     rx: Arc<Cq>,
     posted: usize,
+    srq: Option<Id>,
+}
+
+struct Srq {
+    remote: u32,
+    posted: usize,
+    limit: Arc<Limit>,
 }
 
 pub struct Session {
@@ -177,6 +327,10 @@ pub struct Session {
     local: HashMap<Id, MemoryRegion>,
     remote: HashMap<Id, u32>,
     qps: HashMap<Id, Qp>,
+    srqs: HashMap<Id, Srq>,
+    async_admitted: u64,
+    async_completed: u64,
+    mode: soft_rdma_net::v2::CcMode,
 }
 
 impl Session {
@@ -187,13 +341,100 @@ impl Session {
         Ok(self.qps.get(&qp).ok_or(HANDLE)?.queue.metrics().into())
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn trace(&self, resources: &Resources, error: Option<i32>) -> String {
+        let cqs = resources.cqs.lock().unwrap();
+        let channels = resources.channels.lock().unwrap();
+        let mut cq_pending = 0;
+        let mut published = 0u64;
+        let mut batch_polls = 0u64;
+        for cq in cqs.values() {
+            let (n, p, b) = cq.counters();
+            cq_pending += n;
+            published = published.saturating_add(p);
+            batch_polls = batch_polls.saturating_add(b);
+        }
+        let mut events_pending = 0;
+        let mut delivered = 0u64;
+        let mut unacked = 0u64;
+        for ch in channels.values() {
+            let (n, d, u) = ch.counters();
+            events_pending += n;
+            delivered = delivered.saturating_add(d);
+            unacked = unacked.saturating_add(u);
+        }
+        let pending = self.qps.values().map(|q| q.posted).sum::<usize>()
+            + self.srqs.values().map(|s| s.posted).sum::<usize>();
+        let active = usize::from(error.is_none());
+        let retired = pending * (1 - active);
+        let failed = if error.is_some() {
+            self.async_admitted - self.async_completed
+        } else {
+            0
+        };
+        format!(
+            concat!(
+                r#"{{"version":1,"error":{},"cc":"{:?}","qps":{},"srqs":{},"cqs":{},"channels":{},"mrs":{},"#,
+                r#""posted_receives":{},"retired_receives":{},"cq_pending":{},"cq_published":{},"batch_polls":{},"#,
+                r#""events_pending":{},"events_delivered":{},"events_unacked":{},"#,
+                r#""async_admitted":{},"async_completed":{},"async_aborted":{},"transport":{}}}"#
+            ),
+            error.unwrap_or(0),
+            self.mode,
+            self.qps.len() * active,
+            self.srqs.len() * active,
+            cqs.len(),
+            channels.len(),
+            (self.remote.len() + self.local.len()) * active,
+            pending * active,
+            retired,
+            cq_pending,
+            published,
+            batch_polls,
+            events_pending,
+            delivered,
+            unacked,
+            self.async_admitted,
+            self.async_completed,
+            failed,
+            self.client.metrics().to_json()
+        )
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        for q in self.qps.values_mut() {
+            if q.posted > 0 {
+                match q.queue.flush_receives() {
+                    Ok(n) if n == q.posted => q.posted = 0,
+                    // Older responders support only whole-session FIN.
+                    Err(Fault::Work(Status::BadOpcode)) => return Ok(()),
+                    _ => return Err(IO),
+                }
+            }
+            q.queue.close().map_err(fault)?;
+        }
+        for s in self.srqs.values() {
+            self.client.destroy_srq(s.remote).map_err(fault)?;
+        }
+        for &key in self.remote.values() {
+            self.client.deregister(key).map_err(fault)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, reason: i32) -> Result<()> {
+        let drain = if reason == HANDLE && !self.client.is_closed() {
+            self.drain()
+        } else {
+            Ok(())
+        };
         self.qps.clear();
+        self.srqs.clear();
         let client = self.client.finish();
         if let Some(server) = self.server {
             server.join().map_err(|_| PANIC)?.map_err(|_| IO)?;
         }
-        client.map(|_| ()).map_err(|_| IO)
+        client.map(|_| ()).map_err(|_| IO)?;
+        drain
     }
 
     pub fn register(&mut self, len: u32, access: Access, peer: bool) -> Result<Id> {
@@ -274,7 +515,71 @@ impl Session {
         Ok(())
     }
 
+    pub fn create_srq(&mut self, resources: &Resources, depth: u32, limit: u32) -> Result<Id> {
+        if !(1..=soft_rdma_core::verbs::DEPTH as u32).contains(&depth) || limit > depth {
+            return Err(ARG);
+        }
+        let id = next_id()?;
+        let remote = self.client.create_srq(depth, limit).map_err(fault)?;
+        let event = Arc::new(Limit::new(&self.client, limit));
+        resources.limits.lock().unwrap().insert(id, event.clone());
+        self.srqs.insert(
+            id,
+            Srq {
+                remote,
+                posted: 0,
+                limit: event,
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn modify_srq(&self, id: Id, limit: u32) -> Result<()> {
+        let srq = self.srqs.get(&id).ok_or(HANDLE)?;
+        self.client.modify_srq(srq.remote, limit).map_err(fault)?;
+        srq.limit.modify(limit);
+        Ok(())
+    }
+
+    pub fn post_srq(&mut self, id: Id, wr: &Wr) -> Result<()> {
+        if wr.reserved != 0 {
+            return Err(ARG);
+        }
+        if wr.opcode != Opcode::Recv as u32 {
+            return Err(Status::BadOpcode as i32);
+        }
+        let sg = self.remote_sge(wr.remote_mr, wr.remote_offset, wr.len);
+        let s = self.srqs.get_mut(&id).ok_or(HANDLE)?;
+        self.client
+            .post_srq_receive(s.remote, wr.wr_id, &[sg])
+            .map_err(fault)?;
+        s.posted += 1;
+        Ok(())
+    }
+
+    pub fn destroy_srq(&mut self, resources: &Resources, id: Id) -> Result<()> {
+        let s = self.srqs.get(&id).ok_or(HANDLE)?;
+        if self.qps.values().any(|q| q.srq == Some(id)) {
+            return Err(Status::InvalidState as i32);
+        }
+        self.client.destroy_srq(s.remote).map_err(fault)?;
+        s.limit.stop(HANDLE);
+        resources.limits.lock().unwrap().remove(&id);
+        self.srqs.remove(&id);
+        Ok(())
+    }
+
     pub fn create_qp(&mut self, resources: &Resources, tx: Id, rx: Id) -> Result<Id> {
+        self.create_qp_with(resources, tx, rx, None)
+    }
+
+    pub fn create_qp_with(
+        &mut self,
+        resources: &Resources,
+        tx: Id,
+        rx: Id,
+        srq: Option<Id>,
+    ) -> Result<Id> {
         let (tx, rx) = {
             let cqs = resources.cqs.lock().unwrap();
             (
@@ -283,7 +588,13 @@ impl Session {
             )
         };
         let id = next_id()?;
-        let queue = self.client.open().map_err(fault)?;
+        let queue = match srq {
+            Some(key) => self
+                .client
+                .open_srq(self.srqs.get(&key).ok_or(HANDLE)?.remote),
+            None => self.client.open(),
+        }
+        .map_err(fault)?;
         self.qps.insert(
             id,
             Qp {
@@ -291,6 +602,7 @@ impl Session {
                 tx,
                 rx,
                 posted: 0,
+                srq,
             },
         );
         Ok(id)
@@ -375,11 +687,11 @@ impl Session {
     }
 
     pub fn send(&mut self, id: Id, wrs: &[Wr], list: Option<&[Sge]>) -> Result<()> {
-        self.submit(id, wrs, list, None)
+        self.submit(id, wrs, list, None, None)
     }
 
     pub fn send_sliding(&mut self, id: Id, wrs: &[Wr], depth: usize) -> Result<()> {
-        self.submit(id, wrs, None, Some(depth))
+        self.submit(id, wrs, None, Some(depth), None)
     }
 
     fn submit(
@@ -388,6 +700,7 @@ impl Session {
         wrs: &[Wr],
         list: Option<&[Sge]>,
         depth: Option<usize>,
+        admission: Option<&SyncSender<Result<()>>>,
     ) -> Result<()> {
         let requests = wrs
             .iter()
@@ -400,14 +713,17 @@ impl Session {
         });
         let q = self.qps.get_mut(&id).ok_or(HANDLE)?;
         let two_sided = |op| matches!(op, Opcode::Send | Opcode::RdmaWriteWithImm);
-        let potential = q
-            .posted
-            .min(requests.iter().filter(|w| two_sided(w.opcode)).count());
+        let posted = q.srq.map_or(q.posted, |key| self.srqs[&key].posted);
+        let potential = posted.min(requests.iter().filter(|w| two_sided(w.opcode)).count());
         if Arc::ptr_eq(&q.tx, &q.rx) {
             q.tx.reserve(wrs.len() + potential)?;
         } else {
             q.tx.reserve(wrs.len())?;
             q.rx.reserve(potential)?;
+        }
+        if let Some(ready) = admission {
+            self.async_admitted = self.async_admitted.saturating_add(wrs.len() as u64);
+            let _ = ready.send(Ok(()));
         }
         let tx = if let Some(depth) = depth {
             q.queue
@@ -445,7 +761,13 @@ impl Session {
         if rx.len() != count {
             return Err(IO);
         }
-        q.posted -= count;
+        if let Some(key) = q.srq {
+            let srq = self.srqs.get_mut(&key).ok_or(IO)?;
+            srq.posted -= count;
+            srq.limit.consume(posted, srq.posted);
+        } else {
+            q.posted -= count;
+        }
         let wc = |w: WorkCompletion| Wc {
             wr_id: w.id,
             qp: id,
@@ -459,6 +781,9 @@ impl Session {
         q.tx.publish(tx.into_iter().map(wc));
         if !rx.is_empty() {
             q.rx.publish(rx.into_iter().map(wc));
+        }
+        if admission.is_some() {
+            self.async_completed = self.async_completed.saturating_add(wrs.len() as u64);
         }
         Ok(())
     }

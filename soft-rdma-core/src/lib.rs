@@ -1,5 +1,7 @@
 //! Transport-independent software verbs and registered scatter/gather memory.
 #![forbid(unsafe_code)]
+pub mod congestion;
+pub mod srq;
 pub mod verbs;
 use std::collections::VecDeque;
 use std::ops::{BitOr, Range};

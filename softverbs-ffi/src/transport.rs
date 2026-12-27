@@ -5,7 +5,7 @@ use crate::{ARG, IO, Result, TIMEOUT, UNSUPPORTED, name, next_id};
 use soft_rdma_core::{Access, verbs::Transport};
 use soft_rdma_net::{
     Socket,
-    v2::{self, Client, Config},
+    v2::{self, CcMode, Client},
 };
 use soft_rdma_shm::Channel;
 use std::{
@@ -21,6 +21,7 @@ const RIO: u32 = 3;
 const TCP: u32 = 4;
 const PRIVATE: u32 = 1;
 const NO_CC: u32 = 2;
+const CC_V5: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -93,9 +94,11 @@ impl Params {
         Ok(p)
     }
 
-    fn config(&self) -> Config {
-        Config {
-            congestion_control: self.flags & NO_CC == 0,
+    pub(crate) fn config(&self) -> CcMode {
+        match self.flags & (NO_CC | CC_V5) {
+            NO_CC => CcMode::Fixed,
+            CC_V5 => CcMode::V5,
+            _ => CcMode::V4,
         }
     }
 
@@ -107,7 +110,8 @@ impl Params {
     fn validate(&self, serving: bool) -> Result<()> {
         let private = self.flags & PRIVATE != 0;
         if self.reserved != 0
-            || self.flags & !(PRIVATE | NO_CC) != 0
+            || self.flags & !(PRIVATE | NO_CC | CC_V5) != 0
+            || self.flags & (NO_CC | CC_V5) == (NO_CC | CC_V5)
             || !matches!(self.backend, SHM | UDP | RIO | TCP)
             || (private && serving)
             || self.timeout_ms > 60000
@@ -161,8 +165,8 @@ impl Params {
                     .as_nanos();
                 let nonce = next_id().map_err(|_| io::Error::other("handle space exhausted"))?;
                 let label = format!("ffi_{}_{nonce}_{stamp}", std::process::id());
-                let server = Channel::create(&label)?;
-                Ok((Endpoint::new(Channel::open(&label)?), Endpoint::new(server)))
+                let (client, server) = Channel::pair(&label)?;
+                Ok((Endpoint::new(client), Endpoint::new(server)))
             }
             TCP => {
                 let listener = TcpListener::bind(addr)?;
@@ -240,13 +244,13 @@ impl Params {
             let (client, server) = self.pair().map_err(status)?;
             let task = thread::Builder::new()
                 .name("sv-peer".into())
-                .spawn(move || v2::serve_with(server, Access::ALL, config))
+                .spawn(move || v2::serve_mode(server, Access::ALL, config))
                 .map_err(status)?;
             (client, Some(task))
         } else {
             (self.endpoint(false)?, None)
         };
-        match Client::connect_with(io, config) {
+        match Client::connect_mode(io, config) {
             Ok(c) => Ok((c, peer)),
             Err(e) => {
                 if let Some(t) = peer {
@@ -258,7 +262,7 @@ impl Params {
     }
     pub fn serve(&self, access: Access) -> Result<()> {
         self.validate(true)?;
-        v2::serve_with(self.endpoint(true)?, access, self.config())
+        v2::serve_mode(self.endpoint(true)?, access, self.config())
             .map(|_| ())
             .map_err(status)
     }

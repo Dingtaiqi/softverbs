@@ -24,8 +24,12 @@
  * QP caps allow up to 64 WRs and 32 SGEs per WR, no inline data. Each SGE
  * is nonempty, total payload <=4 MiB. An atomic needs one aligned 8-byte
  * segment and aligned offsets. Only ordinary (not solicited-only) one-shot
- * notifications are supported. ibv_modify_qp handles INIT/RTR/RTS and a
- * same-context destination number. The adapter does not implement SRQs.
+ * notifications are supported. QPs may share a receive FIFO in the same
+ * protection domain. Post to the SRQ instead of each attached QP. The
+ * receiver CQ and qp_num are those of the QP consuming the FIFO head.
+ * ERR flushes private receives to the receive CQ in order. Drain WCs
+ * before RESET, then enter INIT, RTR and RTS. A shared FIFO survives ERR.
+ * RESET resets the destination to self. Use IBV_QP_DEST_QPN to rebind.
  *
  * Object creation returns NULL on failure. Post returns a positive error
  * number and the first bad WR, queued prefixes remain committed. Poll returns
@@ -60,16 +64,25 @@ struct ibv_cq {
     int cqe;
 };
 enum ibv_qp_type { IBV_QPT_RC=2 };
-enum ibv_qp_state { IBV_QPS_RESET=0, IBV_QPS_INIT=1, IBV_QPS_RTR=2, IBV_QPS_RTS=3 };
+enum ibv_qp_state { IBV_QPS_RESET=0, IBV_QPS_INIT=1, IBV_QPS_RTR=2, IBV_QPS_RTS=3, IBV_QPS_ERR=6 };
 enum ibv_qp_attr_mask { IBV_QP_STATE=1, IBV_QP_DEST_QPN=1<<20 };
 struct ibv_qp_attr { enum ibv_qp_state qp_state; uint32_t dest_qp_num; };
 struct ibv_qp_cap {
     uint32_t max_send_wr, max_recv_wr, max_send_sge, max_recv_sge, max_inline_data;
 };
+struct ibv_srq {
+    struct ibv_context *context;
+    void *srq_context;
+    struct ibv_pd *pd;
+    uint32_t handle;
+};
+struct ibv_srq_attr { uint32_t max_wr, max_sge, srq_limit; };
+struct ibv_srq_init_attr { void *srq_context; struct ibv_srq_attr attr; };
+enum ibv_srq_attr_mask { IBV_SRQ_LIMIT=2 };
 struct ibv_qp_init_attr {
     void *qp_context;
     struct ibv_cq *send_cq, *recv_cq;
-    void *srq; /* must be NULL */
+    struct ibv_srq *srq; /* optional, receive caps come from the pool */
     struct ibv_qp_cap cap;
     enum ibv_qp_type qp_type;
     int sq_sig_all;
@@ -94,7 +107,7 @@ enum ibv_wr_opcode {
 enum ibv_send_flags { IBV_SEND_FENCE=1, IBV_SEND_SIGNALED=2 };
 enum ibv_wc_status {
     IBV_WC_SUCCESS=0, IBV_WC_LOC_LEN_ERR=1, IBV_WC_LOC_QP_OP_ERR=2,
-    IBV_WC_LOC_PROT_ERR=4, IBV_WC_REM_ACCESS_ERR=10,
+    IBV_WC_LOC_PROT_ERR=4, IBV_WC_WR_FLUSH_ERR=5, IBV_WC_REM_ACCESS_ERR=10,
     IBV_WC_RNR_RETRY_EXC_ERR=13, IBV_WC_GENERAL_ERR=21
 };
 enum ibv_wc_opcode {
@@ -157,6 +170,16 @@ int ibv_get_cq_event(struct ibv_comp_channel *channel, struct ibv_cq **cq,
 int sv_ibv_get_cq_event_ms(struct ibv_comp_channel *channel, struct ibv_cq **cq,
                            void **cq_context, uint32_t timeout_ms); /* EAGAIN on timeout */
 void ibv_ack_cq_events(struct ibv_cq *cq, unsigned int nevents);
+
+/* Limit zero disables notifications. Crossing below a nonzero limit
+ * disarms it until ibv_modify_srq(..., IBV_SRQ_LIMIT). Waiting returns
+ * EAGAIN on timeout; UINT32_MAX waits until an event or transport failure.
+ * Destroy all attached QPs first. Destruction releases unused receives. */
+struct ibv_srq *ibv_create_srq(struct ibv_pd *pd, struct ibv_srq_init_attr *init);
+int ibv_modify_srq(struct ibv_srq *srq, struct ibv_srq_attr *attr, int mask);
+int ibv_post_srq_recv(struct ibv_srq *srq, struct ibv_recv_wr *wr, struct ibv_recv_wr **bad_wr);
+int sv_ibv_wait_srq_event_ms(struct ibv_srq *srq, uint32_t timeout_ms);
+int ibv_destroy_srq(struct ibv_srq *srq);
 
 struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *init);
 int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int mask);

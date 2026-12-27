@@ -209,6 +209,13 @@ unsafe extern "C" fn ibv_poll_cq(cq: Ptr, n: i32, out: *mut Completion) -> i32 {
             }
             check(out, n)?;
             let list = q.cq.poll(n)?;
+            for qp in s
+                .qps
+                .values_mut()
+                .filter(|p| p.header.rx == cq && !p.flushed.is_empty())
+            {
+                qp.publish_flushes(&q.cq)?;
+            }
             let count = list.len() as i32;
             for (i, item) in list.into_iter().enumerate() {
                 // SAFETY: poll returns at most n items in the caller's array.
@@ -239,6 +246,7 @@ extern "C" fn ibv_wc_status_str(code: i32) -> *const c_char {
         1 => c"local length error",
         2 => c"local QP operation error",
         4 => c"local protection error",
+        5 => c"work request flushed",
         10 => c"remote access error",
         13 => c"receiver not ready",
         21 => c"general error",

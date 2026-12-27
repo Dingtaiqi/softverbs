@@ -400,3 +400,41 @@ fn congestion_simulation_repeats_identically_and_reports_both_arms() {
     assert_eq!(json.matches(r#""congestion_control":true"#).count(), 5);
     assert_eq!(json.matches(r#""congestion_control":false"#).count(), 5);
 }
+
+#[test]
+fn paired_v5_comparisons_match_seed_faults_and_quantiles() {
+    let args = ["cc-sim", "20000", "--compare-v5", "--seed", "20261227"];
+    let csv = run(&args);
+    assert_eq!(csv, run(&args));
+    for report in [csv, run(&["cc-net", "shm", "1024", "--seed", "20261227"])] {
+        let mut rows = report.lines();
+        assert_eq!(rows.next().unwrap().split(',').count(), 23);
+        for scenario in ["loss", "reorder", "jitter", "burst", "mixed"] {
+            let a: Vec<_> = rows.next().unwrap().split(',').collect();
+            let b: Vec<_> = rows.next().unwrap().split(',').collect();
+            assert_eq!(&a[1..4], &[scenario, "V4", "20261227"]);
+            assert_eq!(&b[1..4], &[scenario, "V5", "20261227"]);
+            assert_eq!(a[3..10], b[3..10]);
+            assert_eq!(a[13], "0");
+            for row in [&a, &b] {
+                assert_eq!(row.len(), 23);
+                let v: Vec<_> = row[3..].iter().map(|x| x.parse::<f64>().unwrap()).collect();
+                assert!(v.iter().all(|x| x.is_finite() && *x >= 0.));
+                assert!(v[14..=17].is_sorted());
+                assert!((v[11] - 100. * v[9] / (v[2] + v[9])).abs() < 1e-7);
+            }
+        }
+        assert!(rows.next().is_none());
+    }
+    let json = run(&[
+        "cc-sim",
+        "1024",
+        "--compare-v5",
+        "--seed",
+        "8",
+        "--metrics-json",
+    ]);
+    assert_eq!(json.matches(r#""cc":"V4""#).count(), 5);
+    assert_eq!(json.matches(r#""cc":"V5""#).count(), 5);
+    assert_eq!(json.matches(r#""seed":8"#).count(), 10);
+}

@@ -1,13 +1,51 @@
 # softverbs
 
-Version 0.3.0 implements software RDMA semantics on Linux and Windows x86_64.
+Version 0.4.0 implements software RDMA semantics on Linux and Windows x86_64.
 [SRD2](SRD2.md) carries SEND, READ, WRITE, WRITE_WITH_IMM, 64-bit compare
 and swap (CAS) and fetch and add (FAA) over a shared-memory channel, UDP,
 TCP or Windows Winsock Registered I/O (RIO). It supports multiple registered
 regions, independent QPs, overlapping messages and ordered batches on
 one QP, scatter/gather, sliding credits for independent 4 MiB operations,
-RTT-gradient feedback and selective retransmission. Use cooperating peers on a
+shared receive queues, RTT-gradient feedback and selective retransmission. Use cooperating peers on a
 trusted network. This software does not implement hardware RoCE.
+
+## Version 0.4.0
+
+The [C99 interface](include/softverbs.h) retains ABI 1 and the previous
+structure layouts. The [V5 client](softverbs-ffi/tests/v5.c) shows two
+concurrent producers sharing a receive pool, bulk completion delivery,
+asynchronous work submission and shutdown on each supported transport.
+Use software of the same version at both ends for the new SRD2 operations.
+
+1. Create a pool with `sv_create_srq` and attach one or more QPs using
+   `sv_create_qp_srq`. Post peer buffers through `sv_post_srq_recv`.
+   A successful SEND or WRITE_WITH_IMM consumes the oldest receive and
+   reports the consuming QP on its own receive CQ. A failed operation
+   leaves the receive available. A context supports 16 pools, each with
+   1–64 slots. A pool pins every posted region until consumption or
+   destruction. Detach QPs by destroying them before destroying the pool.
+2. A nonzero limit fires once when occupancy crosses below it. Use
+   `sv_wait_srq_event` and rearm with `sv_modify_srq`. Setting the limit
+   to zero disables future notifications. A previously fired event remains
+   available. Each event goes to a single waiter.
+3. `sv_post_send_async` copies the descriptors, validates the request and
+   reserves CQ room before returning. A background worker executes the
+   sliding batch of up to 64 WRs at depth 1–32. One batch executes at a
+   time per context. Other mutations can block behind it. CQ consumers
+   and event waits run independently. `sv_wait_cq_events` waits for the
+   first event and returns up to the supplied capacity. Acknowledge each
+   delivered record on its own CQ. `sv_poll_cq_batch` writes directly to
+   caller storage and returns zero entries when empty.
+4. `sv_get_trace_json` returns a NUL-terminated snapshot in a
+   `SV_TRACE_CAPACITY` buffer. It includes live object counts, CQ and
+   event activity, asynchronous work accounting and wire metrics. A
+   submission that loses the peer retains terminal accounting until
+   `sv_close`. Aborted work may have affected remote bytes. Reconcile
+   those effects before using a fresh session.
+5. The default controller remains V4. Select `SV_CC_V5` at both ends
+   for delay-aware loss classification or `SV_NO_CC` for a fixed window.
+   These flags are mutually exclusive. See [the paired measurements](SRD2.md#paired-v4-and-v5-measurements)
+   for the deterministic schedule and its limits.
 
 ## C99 shared library
 
@@ -44,7 +82,7 @@ own child server. A successful run exits with status zero and prints
 
 ### Transports, events and the verbs adapter
 
-`sv_abi_version()` remains 1. The V4 exports are additive. New consumers
+`sv_abi_version()` remains 1. The V4 and V5 exports are additive. New consumers
 can use `sv_open_transport` and `sv_serve_transport` with a zero-initialized
 `sv_transport`. IPv4 fields are four octets. Ports are in host byte order.
 
@@ -68,10 +106,10 @@ per armed CQ. Call `sv_get_cq_event` to obtain the CQ and cookie, re-arm
 before draining the CQ and acknowledge the delivered events with
 `sv_ack_cq_events` on their originating CQ. Pending events and outstanding
 acknowledgements keep the CQ busy. A zero timeout polls, `UINT32_MAX` waits
-until an event, close or transport failure. WR execution is synchronous.
+until an event, close or transport failure. The original post calls remain synchronous.
 
 [softverbs_ibv.h](include/softverbs_ibv.h) provides a C99 source-compatible
-RC subset backed by 23 exported `ibv_*` functions. Select `softverbs_shm`,
+RC subset with incremental `ibv_*` exports. Select `softverbs_shm`,
 `softverbs_udp`, `softverbs_tcp` or, on Windows, `softverbs_rio` from
 `ibv_get_device_list`. Use `sv_ibv_open_transport` for an external responder.
 Register a live user buffer in a PD and create send/receive CQs and QPs.
@@ -85,31 +123,39 @@ accepted WRs stay committed. After loss of the peer, event retrieval can
 report EIO and the session retires pending receives. Release child objects
 before closing the context. A failed final FIN can report EIO even though
 the context has been released. There is no system libibverbs binary ABI,
-device file descriptor, SRQ, inline data or solicited-only notification.
+device file descriptor, inline data or solicited-only notification.
 The adapter uses SRD2 mirror copies of registered ranges.
 
-Build the two additional independent consumers with the same offline
+For shared receives, use `ibv_create_srq`, set `ibv_qp_init_attr.srq`
+on QPs in the same PD and post with `ibv_post_srq_recv`. After
+`sv_ibv_wait_srq_event_ms`, rearm with `ibv_modify_srq`. A QP entering ERR
+flushes its private RQ while its shared pool remains available to other QPs.
+Drain WCs before ERR → RESET → INIT → RTR → RTS. Recovery requires a live
+transport. A disconnected session must be released and reopened.
+
+Build the additional independent consumers with the same offline
 library and the following C99 checks.
 
 ```sh
 win=target/x86_64-pc-windows-gnu/release
-for test in v4 ibv
+for test in v4 v5 ibv ibv_v5
 do
-    gcc -std=c99 -pedantic -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
+    gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
         -fsanitize=address,undefined -no-pie -Iinclude "softverbs-ffi/tests/$test.c" \
         -Ltarget/release -lsoftverbs -pthread -Wl,-rpath,'$ORIGIN' -o "target/release/softverbs-$test"
     ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "target/release/softverbs-$test"
-    x86_64-w64-mingw32-gcc -std=c99 -Wall -Wextra -Werror -O2 -Iinclude \
+    x86_64-w64-mingw32-gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -O2 -Iinclude \
         "softverbs-ffi/tests/$test.c" -L"$win" -lsoftverbs -o "$win/softverbs-$test.exe"
 done
 ```
 
-Run `softverbs-v4` and `softverbs-ibv` separately for their private
+Run `softverbs-v4`, `softverbs-v5`, `softverbs-ibv` and `softverbs-ibv_v5` separately for their private
 sessions. For an external pair, start `softverbs-v4 --serve tcp 48103`
 and then run `softverbs-ibv --connect tcp 48103` in a second terminal.
 Other matching endpoint arguments are `shm NAME`, `udp 48103 48104`
 and `rio 48103 48104`. The responder handles one session per invocation.
-The same explicit pairs work with the `softverbs-v4 --connect` client.
+The same arguments work with `softverbs-v4 --connect`. For a V5 pair use
+`softverbs-v5 --serve` and `softverbs-v5 --connect` with matching arguments.
 
 ### Using the C interface
 
@@ -163,15 +209,15 @@ int main(void) {
   A context supports 16 QPs and 32 CQs of depth 1..4096. Each QP can hold
   64 posted receives. A data batch accepts 1..64 WRs subject to the
   [SRD2 message limits](SRD2.md). Use independent output slots in a batch.
-- Check both the immediate return code and each completion status. Posting
-  is synchronous. `sv_wait_cq` bounds waiting for a completion, independent
+- Check both the immediate return code and each completion status. Only
+  `sv_post_send_async` separates admission from execution. `sv_wait_cq` bounds waiting for a completion, independent
   of the transport timeout on a posting call. A zero timeout consumes a
   ready entry or returns `SV_TIMEOUT`. Scheduler delays can extend a wait.
 - See [ownership and concurrency](ARCHITECTURE.md#c99-interface-and-ownership)
   for shared CQs, failed sessions and shutdown. Close all contexts and join
   all caller threads before unloading the library.
 
-## Version 0.3.0 checks
+## Version 0.4.0 checks
 
 Build the release binary below and run these from its directory. Use
 `soft-rdma-bench.exe` on Windows. Each pipeline run launches a child responder.
@@ -187,6 +233,8 @@ soft-rdma-bench inflight shm 1000000 32 4194304 --small-bytes 64 --large-every 1
 soft-rdma-bench inflight udp 256 32 4194304 --small-bytes 64 --no-cc
 soft-rdma-bench --metrics-json
 soft-rdma-bench cc-sim 1000000
+soft-rdma-bench cc-sim 100000 --compare-v5 --seed 20261227
+soft-rdma-bench cc-net udp 4096 --seed 20261227 --metrics-json
 soft-rdma-bench pipeline shm 1000000 1
 soft-rdma-bench pipeline shm 1000000 8
 soft-rdma-bench pipeline udp 1000000 16
@@ -214,7 +262,7 @@ Linux has no RIO backend. Selecting an unsupported backend returns an error.
   See [the timing model](SRD2.md#single-qp-pipeline) for list sizes,
   `credit_refills`, `peak_inflight` and `peak_unacked_replies`.
 * `--metrics-json` emits one JSON document on stdout for inflight, pipeline,
-  soak, chaos or the congestion simulation. With no workload it runs 4,096
+  soak, chaos, cc-net or the congestion simulation. With no workload it runs 4,096
   mixed SHM operations at depth 8. Real workloads include session, peer,
   per-QP and workload data. Use `--no-cc` to switch off RTT feedback at both
   endpoints. Counters include SRD2 overhead. Goodput uses application bytes.

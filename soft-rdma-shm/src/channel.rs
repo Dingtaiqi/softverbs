@@ -58,6 +58,14 @@ impl Channel {
     pub fn live_mappings() -> usize {
         LIVE.load(Relaxed)
     }
+    /// A single real shared mapping for every QP of a local SRD2 session.
+    /// The responder owns the SRQ so neither a sender nor an attach can
+    /// dequeue a descriptor by reading a stale mapped copy.
+    pub fn pair(name: &str) -> io::Result<(Self, Self)> {
+        let responder = Self::create(name)?;
+        Ok((Self::open(name)?, responder))
+    }
+
     pub fn create(name: &str) -> io::Result<Self> {
         Self::new(name, 0)
     }

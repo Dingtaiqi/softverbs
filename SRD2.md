@@ -1,6 +1,6 @@
 # SRD2 sessions
 
-SRD2 is a user-space protocol for trusted peers with a compatible software
+Version 0.4.0 retains the SRD2 user-space protocol for trusted peers with a compatible software
 endpoint. It runs over connected IPv4 UDP, Windows Winsock RIO, a framed TCP
 stream or a private duplex named mapping. It implements software credit
 control and reliable ordering. It provides no authentication, encryption
@@ -196,6 +196,86 @@ over completed payload per full 10 ms bucket. Latency includes retries
 and time waiting behind earlier gaps. The simulator models one link.
 Use `chaos` and `regress` to exercise real transport fault paths separately.
 Pure jitter or isolated packet loss may show little benefit from feedback.
+
+### Paired V4 and V5 measurements
+
+Version 0.4.0 keeps V4 as the default. Use `Client::connect_mode` and
+`serve_mode` or `serve_observed_mode` with `CcMode::V5` at both ends.
+The C selector is `SV_CC_V5`. Fixed and V5 mode together are rejected.
+There is no new header field or mode negotiation.
+
+V5 maintains a monotonically increasing first-send ordinal per direction
+of each QP. A clean ACK for a transmission at least three positions beyond
+a hole can schedule earlier repair for that hole. The packet must be at
+least the smoothed RTT plus the larger of one quarter of that RTT and an
+adaptive reordering allowance old. The allowance starts at 1.6 ms. A
+late original raises it to at least 1.25 times the excess over smoothed
+RTT, capped at 4 ms. An in-order sample removes 1/128 of the excess over
+the floor, rounded up. A tail loss with no later delivery evidence still
+waits for the ordinary RTO. Early repair never delays the RTO or bypasses
+the retry limit. Replayed and retransmitted packets are ineligible.
+
+To keep occasional reordering from dominating delay feedback, V5 bounds
+a late sample at the previous smoothed RTT plus the larger of 600 µs and
+twice the path minimum. Raw RTT counters retain the original sample. A
+pressure score rises by one for each sample above the larger of 600 µs
+and twice the minimum and falls by one otherwise, within 0–32. A score
+of two or a smoothed RTT above this threshold suppresses early repair.
+The strong 3/4 window cut requires both high RTT and a score of at least
+two. A score of three or another loss before 32 clean samples enables a
+loss cut. Other isolated losses are repaired without halving the window.
+The V4 recovery guard and 2–32 fragment bounds still apply. JSON includes
+`early_retries`, `isolated_losses`, `pressure_losses`, `reordered_acks` and
+`min_cwnd`. The fixed-size version 1 C metrics structure is unchanged.
+
+```sh
+soft-rdma-bench cc-sim 100000 --compare-v5 --seed 20261227
+soft-rdma-bench cc-net udp 4096 --seed 20261227 --metrics-json
+soft-rdma-bench cc-net tcp 4096 --seed 20261227
+soft-rdma-bench cc-net rio 4096 --seed 20261227
+python3 conformance/cc_matrix.py target/release/soft-rdma-bench results sim shm udp tcp
+```
+
+The [collector](conformance/cc_matrix.py) produces CSV and JSON from
+one run per backend. Include `rio` on Windows. Paired runs replace the
+sequence in the deterministic schedule with
+`seq + seed × 0x9e3779b97f4a7c15` using wrapping 64-bit arithmetic. The
+simulator includes finite-queue overflow from the offered load. These
+measurements used seed 20261227 with 100,000 simulated messages per arm.
+
+| Scenario | V4 / V5 P99 (µs) | V4 / V5 payload (Mbit/s) | V4 / V5 retransmissions |
+| --- | ---: | ---: | ---: |
+| Isolated loss | 8068 / 1917 | 415.57 / 869.18 | 196 / 196 |
+| Reordering | 624 / 624 | 523.05 / 523.05 | 0 / 0 |
+| Jitter | 360 / 360 | 962.65 / 962.65 | 0 / 0 |
+| Burst | 8812 / 8812 | 307.02 / 307.02 | 1455 / 1455 |
+| Mixed | 8228 / 8221 | 186.58 / 198.33 | 299 / 535 |
+
+The isolated-loss case benefits from earlier repair. Reordering, jitter
+and burst have equal P99 in these runs. The mixed result trades extra
+retransmissions and slightly higher P99.9 for more throughput. Results
+depend on the fault process and operating point.
+
+The [real experiment](soft-rdma-bench/src/stress/compare.rs) uses one new
+loopback session per arm, one 32-deep stream and 1024–8192 distinct 512-byte
+WRITEs. It validates every byte with a separate READ after timing. Complete
+first-attempt SRD2 requests are dropped or held before transport framing.
+A burst adds 80 µs of service per selected request. The actual socket or
+mapping provides other queueing effects. Retries bypass the injector.
+TCP faults occur above the TCP stream. Delayed sends are flushed before
+the next receive. Polling, scheduling, clock granularity and OS coalescing
+affect the results. The same seed fixes which requests are selected, while
+actual arrival order and timing can differ. This loopback experiment does
+not measure physical network congestion or guarantee better tail latency.
+
+Throughput covers application submission through the last scattered
+result. Per-WR latency starts at first transmission and includes in-order
+retirement. `throughput_cv` uses completion counts per full 10 ms bucket,
+with zero reported when fewer than two full buckets exist or the mean is
+zero. The `scheduled_*` columns count selected first attempts, including
+overlapping faults. `drops` counts simulated drops or real injected
+losses. `reordered` counts out-of-order ACK arrivals in the model or
+complete requests held behind gaps by the real responder.
 
 ### Replay and idle checks
 
@@ -402,6 +482,41 @@ or automatic retry using another wire format is performed. If communication
 fails, a prefix may already have been scattered and the peer may have
 executed additional operations. The session becomes unusable. Check the
 application state before attempting work on a new session.
+
+### Shared receive queues and private RQ drain
+
+V5 adds session controls on QP zero and a private receive flush on each
+data QP. Requests begin with a one-byte opcode. The table gives subsequent
+fields in order, with widths in bytes. All multi-byte values are big-endian.
+Responses begin with the usual one-byte status. Successful responses append
+the indicated fields. Existing single-byte OPEN remains the private RQ form.
+
+| Opcode | Request after opcode | Successful reply after status |
+| --- | --- | --- |
+| 9, OPEN with SRQ | SRQ number (4) | QP number (4) |
+| 19, CREATE_SRQ | Depth (4), limit (4) | New session-local SRQ number (4) |
+| 20, POST_SRQ | SRQ (4), WR ID (8), 1–32 entries of rkey (4), offset (8), length (4) | Empty |
+| 21, MODIFY_SRQ | SRQ (4), limit (4) | Empty |
+| 22, DESTROY_SRQ | SRQ (4) | Empty |
+| 23, POLL_SRQ_LIMIT | SRQ (4) | Consumed one pending event (1, zero or one) |
+| 24, FLUSH_RECV on a data QP | Empty | Number of private receives retired (1) |
+
+A session has at most 16 shared queues. Depth is 1–64 and limit is
+0–depth. A successful dequeue from limit to limit minus one queues one
+event and disarms the limit. A zero limit disables future events. Rearming
+does not erase a previously queued event. Every posted SGE must be locally
+writable on the responder and authorized for remote write. An attached
+QP rejects private receive posts. SEND and WRITE_WITH_IMM dequeue only on
+successful execution. Pending receives pin memory until consumed, flushed
+on their private QP or released by destroying an unattached SRQ. FLUSH_RECV
+on an attached QP returns zero and preserves the pool.
+
+Use the [C API](include/softverbs.h) for waiting on limits and batch CQ
+events. The worker owns all transport activity. C limit waiters observe a
+local mirror of successful receive consumption and require no polling RPC.
+`sv_get_trace_json` synchronizes with the current submission and includes
+the session transport counters. A failed asynchronous batch may already
+have produced remote effects before the local result became unavailable.
 
 ### Batches
 

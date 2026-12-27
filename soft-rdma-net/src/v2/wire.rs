@@ -148,11 +148,25 @@ impl Frame {
 }
 
 struct Slot {
+    ordinal: u64,
     sent: Instant,
     replayed: bool,
     deadline: Instant,
     attempts: u8,
     received: bool,
+}
+
+impl Slot {
+    fn due(&self, flow: &Flow) -> Instant {
+        if self.attempts == 1
+            && !self.replayed
+            && let Some(after) = flow.early_retry(self.ordinal)
+        {
+            self.deadline.min(self.sent + after)
+        } else {
+            self.deadline
+        }
+    }
 }
 
 struct Flight {
@@ -191,7 +205,7 @@ impl Flight {
             && s.attempts == 1
             && !s.replayed
         {
-            self.flow.rtt(s.sent.elapsed());
+            self.flow.delivered(s.ordinal, s.sent.elapsed());
         }
     }
 
@@ -205,13 +219,16 @@ impl Flight {
         // One clock sample for all slots of a QP. Only a newly opened
         // credit or an expired timer needs a send attempt.
         if self.slots.len() < self.credit()
-            || self.slots.iter().any(|s| !s.received && s.deadline <= now)
+            || self
+                .slots
+                .iter()
+                .any(|s| !s.received && s.due(&self.flow) <= now)
         {
             self.send_window(io, stats)?;
         }
         for s in &self.slots {
             if !s.received {
-                *wait = (*wait).min(s.deadline.saturating_duration_since(now));
+                *wait = (*wait).min(s.due(&self.flow).saturating_duration_since(now));
             }
         }
         Ok(())
@@ -222,6 +239,7 @@ impl Flight {
         let limit = self.credit().max(self.slots.len());
         self.flow.reserve(limit - self.slots.len());
         self.slots.resize_with(limit, || Slot {
+            ordinal: 0,
             sent: now,
             replayed: false,
             deadline: now,
@@ -230,7 +248,7 @@ impl Flight {
         });
         stats.peak_window = stats.peak_window.max(limit);
         for (j, slot) in self.slots.iter_mut().enumerate() {
-            if slot.received || slot.deadline > now {
+            if slot.received || slot.due(&self.flow) > now {
                 continue;
             }
             if slot.attempts > RETRIES {
@@ -243,10 +261,13 @@ impl Flight {
             let start = i * CHUNK;
             let data = &self.payload[start..(start + CHUNK).min(self.payload.len())];
             let frame = Frame { i, ..self.header };
+            if slot.attempts == 0 {
+                slot.ordinal = self.flow.next_ordinal();
+            }
             slot.sent = Instant::now();
             frame.send(io, data, stats, &self.flow)?;
             if slot.attempts != 0 {
-                self.flow.retransmit();
+                self.flow.retransmit(slot.sent < slot.deadline);
                 stats.retransmits += 1;
             }
             let rto = (RTO_MS << slot.attempts).min(512);
@@ -282,12 +303,12 @@ impl Flight {
             // One sample per ACK, preferring the most recently sent newly
             // confirmed fragment. Never sample a retransmission.
             if slot.attempts == 1 && !slot.replayed {
-                sample = Some(slot.sent);
+                sample = Some((slot.ordinal, slot.sent));
             }
         }
         self.flow.release(released);
-        if let Some(sent) = sample {
-            self.flow.rtt(sent.elapsed());
+        if let Some((ordinal, sent)) = sample {
+            self.flow.delivered(ordinal, sent.elapsed());
         }
         while self.slots.pop_front_if(|s| s.received).is_some() {
             self.base += 1;
@@ -312,8 +333,8 @@ struct Inflight {
     messages: Vec<Message>,
     queued: std::vec::IntoIter<client::Prepared>,
     // A nonempty hint proves that every active packet was sent completely,
-    // and no retry can expire before this instant. ACKs can make the hint
-    // early but never late. Waiting credits and segmented sends disable it.
+    // and no retry can expire before this instant. Adaptive ACK processing
+    // invalidates the hint. Waiting credits and segmented sends disable it.
     short_deadline: Option<Instant>,
 }
 
@@ -587,6 +608,10 @@ impl Lane {
             w.init(seq);
             stats.credit_refills += 1;
         }
+        // New ACK evidence can advance another message's repair deadline.
+        if self.flow.adaptive() {
+            w.short_deadline = None;
+        }
         let m = &mut w.messages[index];
         if !f.ack && !f.reply && m.wire.rx.is_empty() && m.ready.is_none() && seq >= w.ordered {
             m.wire.more = f.more;
@@ -766,7 +791,7 @@ impl Lane {
                             .slots
                             .front()
                             .filter(|_| tx.header.len <= CHUNK)
-                            .map(|s| at.min(s.deadline));
+                            .map(|s| at.min(s.due(&self.flow)));
                     }
                 }
             }
@@ -1246,6 +1271,68 @@ mod boundary_tests {
         assert_eq!(flow.available(), 0);
         drop(next);
         assert_eq!(flow.available(), 2);
+    }
+
+    #[test]
+    fn v5_hole_repair_respects_age_displacement_and_retry_budget() {
+        let (mut io, mut stats) = (Capture::default(), Stats::default());
+        let observer = Observer::default();
+        let flow = observer.open(1, CcMode::V5);
+        let mut lane = Lane::new(flow.clone());
+        lane.start(1, 1, false, vec![3; CHUNK * 5], &mut io, &mut stats)
+            .unwrap();
+        let tx = lane.tx.as_mut().unwrap();
+        let ack = Frame {
+            reply: true,
+            ack: true,
+            i: 0,
+            mask: 0b110,
+            ..tx.header
+        };
+        let now = Instant::now();
+        for slot in &mut tx.slots {
+            slot.sent = now;
+            slot.deadline = now + Duration::from_secs(1);
+        }
+        tx.acknowledge(ack, &mut stats);
+        assert_eq!(tx.slots[0].due(&flow), tx.slots[0].deadline);
+        tx.acknowledge(
+            Frame {
+                mask: 0b11110,
+                ..ack
+            },
+            &mut stats,
+        );
+        assert!(tx.slots[0].due(&flow) < tx.slots[0].deadline);
+        assert!(tx.slots[0].due(&flow) >= now + Duration::from_micros(1600));
+        tx.slots[0].sent = now - Duration::from_millis(5);
+        let mut wait = BEAT;
+        tx.progress(Instant::now(), &mut io, &mut stats, &mut wait)
+            .unwrap();
+        assert_eq!(io.0.len(), 6);
+        assert_eq!(Frame::decode(&io.0[5]).unwrap().0.i, 0);
+        assert_eq!(tx.slots[0].attempts, 2);
+        assert_eq!(tx.slots[0].due(&flow), tx.slots[0].deadline);
+        let metrics = observer.qp_metrics(1).unwrap();
+        assert_eq!(
+            (
+                metrics.early_retries,
+                metrics.isolated_losses,
+                metrics.pressure_losses
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(metrics.cwnd, MAX_INFLIGHT as u64);
+        tx.acknowledge(
+            Frame {
+                i: 5,
+                mask: 0,
+                ..ack
+            },
+            &mut stats,
+        );
+        assert_eq!(observer.qp_metrics(1).unwrap().rtt_samples, 2);
+        assert_eq!(flow.available(), MAX_INFLIGHT);
     }
 
     #[test]

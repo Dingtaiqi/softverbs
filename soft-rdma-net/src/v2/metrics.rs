@@ -1,7 +1,8 @@
 //! One writer per session. Reading counters never sends a transport command
 //! or takes a lock on the packet path. Percentiles describe the last 4096
 //! unambiguous fragment RTTs, rounded up to microseconds.
-use super::{Config, Gradient, HEART, MAX_INFLIGHT};
+use super::{CcMode, Gradient, HEART, MAX_INFLIGHT};
+use soft_rdma_core::congestion::Loss;
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -24,6 +25,12 @@ pub struct Metrics {
     pub tx_packets: u64,
     pub rx_packets: u64,
     pub retransmits: u64,
+    /// Retries issued before the ordinary retransmit deadline.
+    pub early_retries: u64,
+    /// Clean original ACK samples arriving after a later transmission.
+    pub reordered_acks: u64,
+    pub isolated_losses: u64,
+    pub pressure_losses: u64,
     /// ACK frames carrying a nonempty selective bitmap.
     pub sacks: u64,
     /// Fragments newly acknowledged via a selective bitmap.
@@ -32,6 +39,7 @@ pub struct Metrics {
     pub atomic_replays: u64,
     /// Current fragment window. At session scope, last updated data QP.
     pub cwnd: u64,
+    pub min_cwnd: u64,
     pub rate_bps: u64,
     pub cc_decreases: u64,
     /// Total samples since connection or QP creation.
@@ -48,7 +56,8 @@ impl Metrics {
             concat!(
                 r#"{{"tx_bytes":{},"rx_bytes":{},"tx_packets":{},"rx_packets":{},"#,
                 r#""retransmits":{},"sacks":{},"sack_hits":{},"atomic_replays":{},"#,
-                r#""cwnd":{},"rate_bps":{},"cc_decreases":{},"rtt_samples":{},"#,
+                r#""early_retries":{},"reordered_acks":{},"isolated_losses":{},"pressure_losses":{},"#,
+                r#""cwnd":{},"min_cwnd":{},"rate_bps":{},"cc_decreases":{},"rtt_samples":{},"#,
                 r#""rtt_p50_us":{},"rtt_p95_us":{},"rtt_p99_us":{},"rtt_p999_us":{}}}"#
             ),
             self.tx_bytes,
@@ -59,7 +68,12 @@ impl Metrics {
             self.sacks,
             self.sack_hits,
             self.atomic_replays,
+            self.early_retries,
+            self.reordered_acks,
+            self.isolated_losses,
+            self.pressure_losses,
             self.cwnd,
+            self.min_cwnd,
             self.rate_bps,
             self.cc_decreases,
             self.rtt_samples,
@@ -80,6 +94,11 @@ pub(super) struct Counters {
     sacks: AtomicU64,
     sack_hits: AtomicU64,
     atomic_replays: AtomicU64,
+    early_retries: AtomicU64,
+    reordered_acks: AtomicU64,
+    isolated_losses: AtomicU64,
+    pressure_losses: AtomicU64,
+    min_cwnd: AtomicU64,
     cwnd: AtomicU64,
     rate_bps: AtomicU64,
     cc_decreases: AtomicU64,
@@ -98,6 +117,11 @@ impl Default for Counters {
             sacks: AtomicU64::new(0),
             sack_hits: AtomicU64::new(0),
             atomic_replays: AtomicU64::new(0),
+            early_retries: AtomicU64::new(0),
+            reordered_acks: AtomicU64::new(0),
+            isolated_losses: AtomicU64::new(0),
+            pressure_losses: AtomicU64::new(0),
+            min_cwnd: AtomicU64::new(MAX_INFLIGHT as u64),
             cwnd: AtomicU64::new(MAX_INFLIGHT as u64),
             rate_bps: AtomicU64::new(0),
             cc_decreases: AtomicU64::new(0),
@@ -132,6 +156,11 @@ impl Counters {
             sacks: self.sacks.load(Relaxed),
             sack_hits: self.sack_hits.load(Relaxed),
             atomic_replays: self.atomic_replays.load(Relaxed),
+            early_retries: self.early_retries.load(Relaxed),
+            reordered_acks: self.reordered_acks.load(Relaxed),
+            isolated_losses: self.isolated_losses.load(Relaxed),
+            pressure_losses: self.pressure_losses.load(Relaxed),
+            min_cwnd: self.min_cwnd.load(Relaxed),
             cwnd: self.cwnd.load(Relaxed),
             rate_bps: self.rate_bps.load(Relaxed),
             cc_decreases: self.cc_decreases.load(Relaxed),
@@ -175,7 +204,7 @@ impl Observer {
     pub(super) fn lookup(&self, id: u32) -> Option<Arc<Counters>> {
         self.queues.lock().unwrap().get(&id).cloned()
     }
-    pub(super) fn open(&self, id: u32, config: Config) -> Rc<Flow> {
+    pub(super) fn open(&self, id: u32, config: impl Into<CcMode>) -> Rc<Flow> {
         let queue = (!matches!(id, 0 | HEART)).then(|| {
             let c = Arc::new(Counters::default());
             self.queues.lock().unwrap().insert(id, c.clone());
@@ -184,7 +213,8 @@ impl Observer {
         Rc::new(Flow {
             session: self.session.clone(),
             queue,
-            gradient: Cell::new(Gradient::new(config.congestion_control)),
+            gradient: Cell::new(Gradient::with_mode(config.into())),
+            ordinal: Cell::new(0),
             pending: Cell::new(0),
         })
     }
@@ -202,6 +232,7 @@ pub(super) struct Flow {
     session: Arc<Counters>,
     queue: Option<Arc<Counters>>,
     gradient: Cell<Gradient>,
+    ordinal: Cell<u64>,
     pending: Cell<usize>,
 }
 
@@ -245,27 +276,54 @@ impl Flow {
     pub fn sack_hit(&self) {
         self.both(|c| add(&c.sack_hits, 1));
     }
-    pub fn retransmit(&self) {
-        self.both(|c| add(&c.retransmits, 1));
-        self.update(Gradient::on_loss);
+    pub fn next_ordinal(&self) -> u64 {
+        let n = self.ordinal.get().saturating_add(1);
+        self.ordinal.set(n);
+        n
     }
-    // A duplicate request alone can be reordering. Only actual retransmit
-    // timeouts cause a loss cut.
+    pub fn adaptive(&self) -> bool {
+        self.gradient.get().mode() == CcMode::V5
+    }
+    pub fn early_retry(&self, ordinal: u64) -> Option<Duration> {
+        self.gradient.get().early_retry(ordinal)
+    }
+    pub fn retransmit(&self, early: bool) {
+        let loss = self.update(Gradient::loss);
+        self.both(|c| {
+            add(&c.retransmits, 1);
+            if early {
+                add(&c.early_retries, 1);
+            }
+            match loss {
+                Some(Loss::Isolated) => add(&c.isolated_losses, 1),
+                Some(Loss::Pressure) => add(&c.pressure_losses, 1),
+                None => {}
+            }
+        });
+    }
+    // A duplicate request alone can be reordering. Replaying the cached
+    // reply does not constitute a loss observation.
     pub fn replay(&self, atomics: u64) {
         self.both(|c| {
             add(&c.retransmits, 1);
             add(&c.atomic_replays, atomics);
         });
     }
+    #[cfg(test)]
     pub fn rtt(&self, rtt: Duration) {
+        self.delivered(0, rtt);
+    }
+    pub fn delivered(&self, ordinal: u64, rtt: Duration) {
         let us = rtt.as_nanos().div_ceil(1000).clamp(1, u64::MAX as u128) as u64;
         self.both(|c| c.sample(us));
-        self.update(|g| g.on_ack(rtt));
+        if self.update(|g| g.delivered(ordinal, rtt)) {
+            self.both(|c| add(&c.reordered_acks, 1));
+        }
     }
-    fn update(&self, f: impl FnOnce(&mut Gradient)) {
+    fn update<T>(&self, f: impl FnOnce(&mut Gradient) -> T) -> T {
         let mut g = self.gradient.get();
         let old = g.window();
-        f(&mut g);
+        let result = f(&mut g);
         self.gradient.set(g);
         if self.queue.is_some() {
             let rate = g.rate_bps();
@@ -273,10 +331,13 @@ impl Flow {
                 c.cwnd.store(g.window() as u64, Relaxed);
                 c.rate_bps.store(rate, Relaxed);
                 if g.window() < old {
+                    c.min_cwnd
+                        .store(c.min_cwnd.load(Relaxed).min(g.window() as u64), Relaxed);
                     add(&c.cc_decreases, 1);
                 }
             });
         }
+        result
     }
 }
 
@@ -292,7 +353,7 @@ mod tests {
     #[test]
     fn snapshot_quantiles_are_nearest_rank_and_rolling() {
         let o = Observer::default();
-        let f = o.open(1, Config::default());
+        let f = o.open(1, CcMode::default());
         let q = o.lookup(1).unwrap();
         for i in 1..=SAMPLES * 2 {
             f.rtt(Duration::from_micros(i as u64));

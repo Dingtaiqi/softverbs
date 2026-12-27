@@ -22,7 +22,7 @@ struct Span {
     len: u32,
 }
 pub(super) struct Receive {
-    id: u64,
+    pub(super) id: u64,
     spans: Vec<Span>,
 }
 
@@ -143,9 +143,34 @@ impl State {
         Ok(span)
     }
 
+    unsafe fn shared_receive(&mut self, srq: Ptr, wr: &RecvWr) -> Result<()> {
+        let client = self.live()?;
+        let key = srq as usize;
+        let pool = self.srqs.get(&key).ok_or(HANDLE)?;
+        if pool.posted.len() >= pool.depth {
+            return Err(FULL);
+        }
+        // SAFETY: the same input lifetime and validation as for private WRs.
+        let list = unsafe { input(wr.list, wr.count as u32, pool.sge) }?;
+        let (spans, _) = self.spans(pool.header.pd, list, true)?;
+        let remote = spans.iter().map(Span::remote).collect::<Vec<_>>();
+        client
+            .post_srq_receive(pool.remote, wr.id, &remote)
+            .map_err(fault)?;
+        self.srqs
+            .get_mut(&key)
+            .unwrap()
+            .posted
+            .push_back(Receive { id: wr.id, spans });
+        Ok(())
+    }
+
     unsafe fn receive(&mut self, qp: Ptr, wr: &RecvWr) -> Result<()> {
         self.live()?;
         let q = self.qps.get(&(qp as usize)).ok_or(HANDLE)?;
+        if q.srq.is_some() || !matches!(q.header.state, 1..=3) {
+            return Err(ARG);
+        }
         if q.posted.len() >= q.cap.recv as usize {
             return Err(FULL);
         }
@@ -177,7 +202,7 @@ impl State {
             .iter()
             .find(|(_, r)| r.header.num == dest)
             .ok_or(HANDLE)?;
-        if peer.header.state < 2 {
+        if !matches!(peer.header.state, 2 | 3) {
             return Err(BUSY);
         }
         let target_pd = peer.header.pd;
@@ -239,7 +264,11 @@ impl State {
             Err(e) => return Err(e),
         };
         let receive = matches!(op, Opcode::Send | Opcode::RdmaWriteWithImm);
-        let can_receive = receive && !peer.posted.is_empty();
+        let can_receive = receive
+            && match peer.srq {
+                Some(k) => !self.srqs[&k].posted.is_empty(),
+                None => !peer.posted.is_empty(),
+            };
         // Even an unsignaled WR can require a failure completion. Reserve the
         // maximum number of simultaneously possible completions before I/O.
         if Arc::ptr_eq(tx, rx) {
@@ -295,7 +324,10 @@ impl State {
         let mut receive_wc = None;
         if receive {
             let result = peer.queue.poll_receive().map_err(|_| IO)?;
-            let posted = peer.posted.pop_front().ok_or(IO)?;
+            let posted = match peer.srq {
+                Some(k) => self.srqs.get_mut(&k).ok_or(IO)?.take()?,
+                None => peer.posted.pop_front().ok_or(IO)?,
+            };
             if posted.id != result.id
                 || result.bytes != len
                 || result.immediate.is_some() != (op == Opcode::RdmaWriteWithImm)
@@ -337,11 +369,17 @@ impl State {
     }
 }
 
+enum QueueKind {
+    Send,
+    Receive,
+    Shared,
+}
+
 unsafe fn chain<T>(
     qp: Ptr,
     first: *mut T,
     bad: *mut *mut T,
-    sending: bool,
+    kind: QueueKind,
     mut post: impl FnMut(&mut State, &T) -> Result<*mut T>,
 ) -> i32 {
     if !bad.is_null() && check(bad, 1).is_err() {
@@ -351,8 +389,18 @@ unsafe fn chain<T>(
     let mut current = first;
     let rc = op(|| {
         with(qp, |_, s| {
-            let cap = s.qps.get(&(qp as usize)).ok_or(HANDLE)?.cap;
-            let max = if sending { cap.send } else { cap.recv } as usize;
+            let key = qp as usize;
+            let max = match kind {
+                QueueKind::Send => s.qps.get(&key).ok_or(HANDLE)?.cap.send as usize,
+                QueueKind::Receive => {
+                    let q = s.qps.get(&key).ok_or(HANDLE)?;
+                    if q.srq.is_some() {
+                        return Err(ARG);
+                    }
+                    q.cap.recv as usize
+                }
+                QueueKind::Shared => s.srqs.get(&key).ok_or(HANDLE)?.depth,
+            };
             let mut visited = Vec::with_capacity(max);
             if current.is_null() {
                 return Err(ARG);
@@ -387,7 +435,7 @@ unsafe extern "C" fn ibv_post_send(qp: Ptr, first: *mut SendWr, bad: *mut *mut S
     // SAFETY: the submitted list, output slot and active payloads follow
     // the C contract through the complete posting call.
     unsafe {
-        chain(qp, first, bad, true, |s, w| {
+        chain(qp, first, bad, QueueKind::Send, |s, w| {
             s.send(qp, w)?;
             Ok(w.next)
         })
@@ -402,8 +450,20 @@ pub(super) unsafe extern "C" fn ibv_post_recv(
     // SAFETY: the submitted list and output slot stay live during post,
     // and the application keeps registered destinations until their WC.
     unsafe {
-        chain(qp, first, bad, false, |s, w| {
+        chain(qp, first, bad, QueueKind::Receive, |s, w| {
             s.receive(qp, w)?;
+            Ok(w.next)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibv_post_srq_recv(srq: Ptr, first: *mut RecvWr, bad: *mut *mut RecvWr) -> i32 {
+    // SAFETY: the caller owns the WR chain for this call and keeps the
+    // registered buffers until completion or successful SRQ destruction.
+    unsafe {
+        chain(srq, first, bad, QueueKind::Shared, |s, w| {
+            s.shared_receive(srq, w)?;
             Ok(w.next)
         })
     }

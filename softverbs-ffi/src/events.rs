@@ -10,6 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Event {
+    pub cq: Id,
+    pub cookie: u64,
+}
+const _: () = {
+    assert!(size_of::<Event>() == 16);
+    assert!(std::mem::offset_of!(Event, cookie) == 8);
+};
+
 const BUSY: i32 = Status::InvalidState as i32;
 const FULL: i32 = Status::QueueFull as i32;
 const CAP: usize = 4096;
@@ -27,6 +38,7 @@ struct State {
     subscribers: HashMap<Id, Sub>,
     queue: VecDeque<Id>,
     armed: usize,
+    delivered: u64,
     error: Option<i32>,
 }
 
@@ -67,6 +79,31 @@ impl Channel {
     }
 
     pub fn get(&self, timeout_ms: u32) -> Result<(Id, u64)> {
+        let mut event = Event::default();
+        self.get_many(timeout_ms, 1, |_, item| event = item)?;
+        Ok((event.cq, event.cookie))
+    }
+
+    pub fn counters(&self) -> (usize, u64, u64) {
+        let state = self.state.lock().unwrap();
+        (
+            state.queue.len(),
+            state.delivered,
+            state
+                .subscribers
+                .values()
+                .fold(0u64, |a, s| a.saturating_add(s.borrowed)),
+        )
+    }
+
+    /// The caller validates the whole output array before entering. Once a
+    /// wakeup is observed, transfer up to capacity records in the same lock.
+    pub fn get_many(
+        &self,
+        timeout_ms: u32,
+        capacity: usize,
+        mut write: impl FnMut(usize, Event),
+    ) -> Result<usize> {
         let start = Instant::now();
         let timeout = Duration::from_millis(u64::from(timeout_ms));
         let mut state = self.state.lock().unwrap();
@@ -74,11 +111,23 @@ impl Channel {
             if let Some(err) = state.error {
                 return Err(err);
             }
-            if let Some(id) = state.queue.pop_front() {
-                let sub = state.subscribers.get_mut(&id).ok_or(HANDLE)?;
-                sub.pending -= 1;
-                sub.borrowed += 1;
-                return Ok((id, sub.cookie));
+            if !state.queue.is_empty() {
+                let count = state.queue.len().min(capacity);
+                for i in 0..count {
+                    let id = state.queue.pop_front().unwrap();
+                    let sub = state.subscribers.get_mut(&id).ok_or(HANDLE)?;
+                    sub.pending -= 1;
+                    sub.borrowed += 1;
+                    write(
+                        i,
+                        Event {
+                            cq: id,
+                            cookie: sub.cookie,
+                        },
+                    );
+                }
+                state.delivered = state.delivered.saturating_add(count as u64);
+                return Ok(count);
             }
             // No new submission is needed to observe a dead transport. The
             // SRD2 worker sets a flag after its heartbeat fails. Sleep on the

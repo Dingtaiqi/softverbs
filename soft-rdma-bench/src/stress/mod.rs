@@ -1,6 +1,8 @@
 //! Native two-process SRD2 soak and fault acceptance.
 mod chaos;
+mod compare;
 pub(super) use chaos::chaos;
+pub(super) use compare::compare;
 mod pipeline;
 pub(super) use pipeline::pipeline;
 mod process;

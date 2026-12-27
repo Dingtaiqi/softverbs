@@ -277,6 +277,10 @@ struct Stats {
 
 const HELP:&str="soft-rdma-bench --metrics-json    (default: inflight shm 4096 8 64)
 soft-rdma-bench cc-sim [count] [--metrics-json]
+soft-rdma-bench cc-sim <count> --compare-v5 --seed N [--metrics-json]
+soft-rdma-bench cc-net <shm|udp|rio|tcp> <count> --seed N [--metrics-json]
+    Compare V4 and V5 on identical first-attempt fault schedules.
+    cc-net uses 512-byte WRs, QD 32, 1024..8192 operations per arm.
 soft-rdma-bench chaos <shm|udp|rio|tcp>
 soft-rdma-bench idle [milliseconds]
 soft-rdma-bench session-idle <shm|udp|rio|tcp> <milliseconds>
@@ -310,6 +314,16 @@ fn main() -> io::Result<()> {
         ["v2-peer", backend, port, addr, mode, cc] => {
             stress::worker(backend, port, addr, mode, cc)?
         }
+        ["cc-sim", n, "--compare-v5", "--seed", seed] => {
+            stress::compare("sim", n, seed, options.json)?
+        }
+        [
+            "cc-net",
+            backend @ ("shm" | "udp" | "rio" | "tcp"),
+            n,
+            "--seed",
+            seed,
+        ] => stress::compare(backend, n, seed, options.json)?,
         ["cc-sim", rest @ ..] => stress::simulate(rest, options.json)?,
         [
             mode @ ("pipeline" | "inflight"),
