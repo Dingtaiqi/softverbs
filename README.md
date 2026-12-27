@@ -173,6 +173,13 @@ int main(void) {
 
 ## Version 0.3.0 checks
 
+[Protocol contract checks](PROTOCOL_ROBUSTNESS.md) include reproducible
+SRD1, SRD2 and SHM workloads in a separate offline workspace. The
+[concurrency record](UNSAFE_AUDIT.md) gives the state counts, production
+thread tests and assumptions behind the ring and completion checks.
+The bounded model uses the standard library. Loom and Miri were unavailable
+in the validation toolchain.
+
 Build the release binary below and run these from its directory. Use
 `soft-rdma-bench.exe` on Windows. Each pipeline run launches a child responder.
 The default payload is 64 bytes and all atomics operate on eight-byte words.
