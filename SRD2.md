@@ -8,6 +8,18 @@ control and reliable ordering. It provides no authentication, encryption
 or hardware RoCE interoperability. Keep both
 endpoints and all shared pages on trusted networks and machines.
 
+## Deterministic regression checks
+
+From the workspace root run `cargo test --offline --locked --workspace -- contracts::`.
+The [SRD2 contract](proto-proptest/src/srd2.rs) sends ordered batches
+through the actual request and reply lanes. The [V5 session
+checks](proto-proptest/src/v5.rs) use two attached QPs and a replacement
+QP on one shared pool, verify partial CQ polls, and prove the remaining
+credits can be consumed after detaching a QP. They repeat the same verbs
+with fixed credits, V4 feedback and V5 feedback. An independent sequence
+of ACKs and losses checks the mode-specific decisions without relying on
+elapsed wall time. See [the measured workload](PROTOCOL_ROBUSTNESS.md).
+
 ## Run the two-process checks
 
 Build the release binary as described in [README.md](README.md). Run each

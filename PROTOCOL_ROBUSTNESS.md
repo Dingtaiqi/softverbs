@@ -35,32 +35,65 @@ values. Each iteration also checks individual fields, payloads and state.
   the gap selectively and publish exactly one complete message. The run
   counted 20,017,094 data fragments and 30,034,188 total frames including
   ACKs. It observed 17,094 selective ACK hits and zero retransmissions.
-* Six unit tests passed. A separate test sends one 4 MiB WRITE and one
-  4 MiB READ across both lanes and compares the entire result. Those two
-  operations are excluded from the release totals.
+* A separate workspace test sends one 4 MiB WRITE and one 4 MiB READ and
+  compares every returned byte. These two operations are excluded from the
+  ten-million-batch workload.
 
-[build.rs](proto-proptest/build.rs) stages the original private codecs in
-Cargo's build directory. It omits socket adapters, the simulator and
-upstream network tests. The test client wrapper calls the original
-encoder, and two in-memory queues deliver frames to the original decoder
-and receiver. The SHM ring source is included directly. The staging step
-requires the same source module boundaries as the recorded revision.
+## V5 compatibility
 
-The results cover single-process protocol semantics. They do not assess
-socket or RIO performance, cross-process mapping, concurrent scheduling,
-network loss or recovery from a disconnected peer. Counts are workload
-sizes and provide no branch-coverage percentage. No production change
-was needed for the exercised cases.
+The [V5 contract](proto-proptest/src/v5.rs) establishes a local SRD2 client
+and server over two in-memory channels. For each of the three congestion
+modes it posts eight credits to one shared pool with a limit of three.
+Two QPs consume six receives. Each polls its own completions in order,
+including a partial drain and a zero-capacity poll. The test checks a
+one-shot limit event, keeps the remaining credits when one QP closes, then
+uses a replacement QP with a distinct queue number. Rearming at one
+produces exactly one more event. A full readback checks scatter into the
+posted slots and the separate WRITE_WITH_IMM targets. The private queue
+posts three receives, delivers one, flushes two and retrieves the published
+completion. The responder must report zero remaining resources at FIN.
+
+The core QP test verifies that a send in ERR produces an error completion
+without executing its transfer. After draining, the same QP transitions
+through RESET, INIT, RTR and RTS and a fresh send executes once. The public
+[RC client](softverbs-ffi/tests/ibv_v5.c) also checks that undrained flush
+completions keep RESET busy.
+
+For a fixed RTT sample, the deterministic feedback checks expect these
+window sizes after two loss indications. A short additional sequence
+checks reordering and V5 early retry. The default remains V4.
+
+| Mode | After one loss | After two losses | Isolated / pressure counters |
+| --- | ---: | ---: | ---: |
+| Fixed | 32 | 32 | 0 / 0 |
+| V4 | 16 | 16 | 0 / 2 |
+| V5 | 32 | 16 | 1 / 1 |
+
+Workspace tests include the shared sources in their production modules
+under `cfg(test)`. In the isolated executable, [build.rs](proto-proptest/build.rs)
+stages the same private codecs and SHM ring in Cargo's build directory.
+It relies on the current module names and the original unit test modules
+following each implementation. The ordinary workspace tests load the
+production modules directly.
+No new public library API or registry crate is required. Data counts
+describe exercised operations. The contract run measures no network or
+socket performance. The real transport and process-exit checks are
+documented in [SRD2.md](SRD2.md#run-the-two-process-checks).
 
 ## Reproduce
 
 From the repository root, use Rust and Cargo 1.100.1 with the x86-64
 Linux toolchain, the Windows GNU target, and cached `crc32fast` 1.5.0 and
-`cfg-if` 1.0.5. Clippy passed on both targets. Tests and release runs
-executed on Linux.
+`cfg-if` 1.0.5. The root workspace uses the original five cached
+registry packages. The table records a Linux run from a clean archive
+of the 0.4.1 merge. Both workspaces passed Clippy and release builds on
+Linux and for the cross-compiled Windows GNU target.
 
 ```sh
-export CARGO_BUILD_JOBS=2
+export CARGO_BUILD_JOBS=2 CARGO_NET_OFFLINE=true
+cargo fmt --all -- --check
+cargo test --offline --locked --workspace
+cargo test --offline --locked --workspace -- contracts::
 m=proto-proptest/Cargo.toml
 cargo fmt --manifest-path "$m" --check
 cargo clippy --manifest-path "$m" --offline --locked --all-targets -- -D warnings
@@ -72,10 +105,19 @@ cmp first.log repeat.log
 sha256sum first.log repeat.log Cargo.lock proto-proptest/Cargo.lock
 ```
 
+The root workspace passed 116 tests, including nine protocol checks.
+The isolated workspace passed the same nine checks. Do not sum these
+counts. The final line of each release run was
+
+```text
+PASS softverbs-v5 modes=fixed,v4,v5 sessions=3 srq_receives=24 private_receives=3 limit_events=6 immediate=9 qp_recoveries=1
+```
+
 | Recorded item | Value |
 | --- | --- |
-| Production baseline | `349588d606dc6804b4eb1eec4667dd9f9fc8a24e` |
-| Test source commit | `7d87379e82424a6b6d5dbfd4bc056ced63cbde12` |
-| SHA-256 of each release stdout file, UTF-8 with LF | `3b321bed5590217f7c6dc4fbc1384e6cff7629015675e9d4662e4362a7f985ca` |
-| Main lockfile SHA-256 | `3991f854df9abefd97fa4c24f7f73576f009f652b1503c3126abbe430f671e09` |
-| Fixture lockfile SHA-256 | `496f76508878aac0207d8e165fc8a0da666310b3fa32d986945feabedd5ce34e` |
+| V5 production baseline | `2613be9f58c905319195adedb7094ba63ac3849a` |
+| V4 fixture commit | `7d87379e82424a6b6d5dbfd4bc056ced63cbde12` |
+| Verified 0.4.1 merge | `f66173a3c38f47ccb900009476d73fe4cdf4ee0e` |
+| SHA-256 of each release stdout file, UTF-8 with LF | `b56c5931650584ea00839ea6628e50e5753fc3aa372b7148528149f764a22828` |
+| Main lockfile SHA-256 | `6c8defe24072ba9188e37fe7f5e51824a18ed4b74cfb59148cf3c445556a6399` |
+| Fixture lockfile SHA-256 | `012e1d19ab5d4ef2c41dc7ff3015cc8635fe6a097405580662f9929c3422b5ea` |

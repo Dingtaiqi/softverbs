@@ -220,11 +220,14 @@ int main(void) {
 
 ## Version 0.4.1 checks
 
-[Protocol contract checks](PROTOCOL_ROBUSTNESS.md) include reproducible
-SRD1, SRD2 and SHM workloads in a separate offline workspace. The
-[concurrency record](UNSAFE_AUDIT.md) gives the state counts, production
-thread tests and assumptions behind the ring and completion checks.
-The bounded model uses the standard library. Loom and Miri were unavailable
+The [protocol contract checks](PROTOCOL_ROBUSTNESS.md) run as nine tests
+within `cargo test --offline --locked --workspace`. The same checks also
+run in the independent `proto-proptest` workspace. Its release program
+checks ten million SRD1 datagrams, ten million ring entries and ten million
+SRD2 batches. It then checks shared receive ownership and partial CQ
+drains under fixed, V4 and V5 feedback. QP recovery runs once per test
+program. The [concurrency record](UNSAFE_AUDIT.md) gives the bounded
+model's state counts and assumptions. Loom and Miri were unavailable
 in the validation toolchain.
 
 Build the release binary below and run these from its directory. Use
@@ -331,10 +334,26 @@ cargo build --offline --locked --workspace --release --target x86_64-pc-windows-
 cargo test --offline --locked --workspace --release --target x86_64-pc-windows-gnu --no-run
 ```
 
-On the shared CT builder, prefix every Cargo compile/test/Clippy command above
-A local vendor config can be
-supplied with `cargo --config target/vendor-config.toml ...`. That directory
-is intentionally outside Git and will be removed by cargo clean.
+When using vendor sources, place the Cargo source replacement configuration
+in a local `.cargo/config.toml`. The standalone protocol checks use the same
+versions of `crc32fast` and `cfg-if` as the root lockfile.
+
+## Manual Windows packaging
+
+The [Windows workflow](.github/workflows/windows-release.yml) accepts only
+manual dispatch. Leave `publish_tag` empty for an artifact-only run. Its
+default input selects the owner's SoftND repository at a full commit ID.
+For another checkout, set `softnd_repository` and `softnd_sha` together.
+The selected revision must supply the matching offline build tools. The
+workflow provisions the pinned inputs before building with Cargo offline.
+
+The Windows gate runs both Rust test suites, the long protocol program,
+five C99 consumers and the 4 MiB mixed workload with all four transports.
+The candidate ZIP contains the benchmark, DLL, two public headers,
+five C99 test programs, build metadata and their digests. A new
+`vMAJOR.MINOR.PATCH` input requests a separate publication job. That job
+requires a successful build, verifies the exact archive and rejects a
+preexisting tag or release.
 
 ## Legacy loopback microbenchmarks
 

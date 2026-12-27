@@ -18,6 +18,24 @@ Rust. Neither hardware verbs nor a kernel driver are required.
                 soft-rdma-core      PD / MR / QP / SRQ / CQ / WR / WC
 ```
 
+## Protocol checks
+
+The production crates load [shared contract sources](proto-proptest/src)
+under `cfg(test)` only. SRD1, the ring and SRD2 each run assertions within
+their own module boundary. The SRD2 client encoder has module-level
+visibility inside `v2`. It stays private to the crate. The
+[standalone build](proto-proptest/build.rs) also stages those private
+implementations for a longer fixed-seed run without adding a library
+entry point. Neither these tests nor the packaging workflow add exported
+ABI symbols.
+
+The V5 contract sessions use channel pairs that implement `Transport` and
+the production client and server workers. The test fixes post order and
+checks observable completions independently of worker scheduling. A separate
+core QP state machine checks recovery on the same local QP. The C99 tests
+exercise the public adapter against real endpoints. See [protocol
+evidence](PROTOCOL_ROBUSTNESS.md) for the scope and reproduction commands.
+
 ## C99 interface and ownership
 
 [softverbs.h](include/softverbs.h) defines ABI version 1. The dynamic library
