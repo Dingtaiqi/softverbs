@@ -1,21 +1,21 @@
 //! One caller at a time mutates an SRD2 client and its local registry.
 //! Distinct contexts progress independently, including during shutdown.
 use crate::{ARG, HANDLE, IO, Id, PANIC, Result, Sge, Wc, Wr, catch, cq::Cq, next_id};
+use crate::{
+    metrics::Snapshot,
+    transport::{Params, Peer},
+};
 use soft_rdma_core::{
     Access, MemoryRegion, Opcode, Status, WorkCompletion, WorkRequest,
     verbs::{MAX_QPS, Registry, Sge as LocalSge},
 };
-use soft_rdma_net::v2::{self, Client, Fault, Queue, RemoteSge};
-use soft_rdma_shm::Channel;
+use soft_rdma_net::v2::{Client, Fault, Queue, RemoteSge};
 use std::{
     collections::HashMap,
-    io, process,
+    io,
     sync::{Arc, LazyLock, Mutex},
-    thread::{Builder, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-type Peer = JoinHandle<io::Result<v2::Stats>>;
 type Cqs = HashMap<Id, Arc<Cq>>;
 struct Context {
     session: Mutex<Option<Session>>,
@@ -46,33 +46,13 @@ impl Context {
 }
 
 pub fn open(name: Option<&str>) -> Result<Id> {
+    connect(&Params::shm(name)?)
+}
+
+pub fn connect(params: &Params) -> Result<Id> {
     let id = next_id()?;
     let memory = Registry::default();
-    let (channel, server) = if let Some(name) = name {
-        (Channel::open(name).map_err(|_| IO)?, None)
-    } else {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let name = format!("ffi_{}_{}_{}", process::id(), id, stamp);
-        let server = Channel::create(&name).map_err(|_| IO)?;
-        let client = Channel::open(&name).map_err(|_| IO)?;
-        let thread = Builder::new()
-            .name("sv-peer".into())
-            .spawn(move || v2::serve(server, Access::ALL))
-            .map_err(|_| IO)?;
-        (client, Some(thread))
-    };
-    let client = match Client::connect(channel) {
-        Ok(client) => client,
-        Err(_) => {
-            if let Some(t) = server {
-                let _ = t.join();
-            }
-            return Err(IO);
-        }
-    };
+    let (client, server) = params.connect()?;
     let session = Session {
         client,
         server,
@@ -92,8 +72,7 @@ pub fn open(name: Option<&str>) -> Result<Id> {
 }
 
 pub fn serve(name: &str, access: Access) -> Result<()> {
-    let channel = Channel::create(name).map_err(|_| IO)?;
-    v2::serve(channel, access).map(|_| ()).map_err(|_| IO)
+    Params::shm(Some(name))?.serve(access)
 }
 
 pub fn close(id: Id) -> Result<()> {
@@ -147,6 +126,13 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn metrics(&self, qp: Id) -> Result<Snapshot> {
+        if qp == 0 {
+            return Ok(self.client.metrics().into());
+        }
+        Ok(self.qps.get(&qp).ok_or(HANDLE)?.queue.metrics().into())
+    }
+
     fn finish(mut self) -> Result<()> {
         self.qps.clear();
         let client = self.client.finish();
@@ -323,6 +309,20 @@ impl Session {
     }
 
     pub fn send(&mut self, id: Id, wrs: &[Wr], list: Option<&[Sge]>) -> Result<()> {
+        self.submit(id, wrs, list, None)
+    }
+
+    pub fn send_sliding(&mut self, id: Id, wrs: &[Wr], depth: usize) -> Result<()> {
+        self.submit(id, wrs, None, Some(depth))
+    }
+
+    fn submit(
+        &mut self,
+        id: Id,
+        wrs: &[Wr],
+        list: Option<&[Sge]>,
+        depth: Option<usize>,
+    ) -> Result<()> {
         let requests = wrs
             .iter()
             .map(|w| self.request(w))
@@ -343,7 +343,14 @@ impl Session {
             q.tx.reserve(wrs.len())?;
             q.rx.reserve(potential)?;
         }
-        let tx = if let Some(list) = list {
+        let tx = if let Some(depth) = depth {
+            q.queue
+                .post_send_sliding(&mut self.memory, &requests, depth)
+                .map_err(|_| IO)?
+                .into_iter()
+                .map(|timed| timed.completion)
+                .collect()
+        } else if let Some(list) = list {
             vec![
                 q.queue
                     .submit(&mut self.memory, requests[0], &list)

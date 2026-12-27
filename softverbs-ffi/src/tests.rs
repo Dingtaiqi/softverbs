@@ -172,3 +172,82 @@ fn posting_waiting_and_two_closers_race_without_stale_access() {
         });
     }
 }
+
+#[test]
+fn transport_parameters_reject_ambiguous_fields_before_open() {
+    let mut params = transport::Params::shm(None).unwrap();
+    let mut id = 42;
+    // SAFETY: initialized descriptor, separate output handle.
+    unsafe {
+        params.local_port = 12000;
+        assert_eq!(sv_open_transport(&params, &mut id), ARG);
+        params.local_port = 0;
+        assert_eq!(sv_serve_transport(&params, 15), ARG);
+        params.backend = 99;
+        assert_eq!(sv_open_transport(&params, &mut id), ARG);
+        params.backend = 2;
+        params.flags = 0;
+        assert_eq!(sv_open_transport(&params, &mut id), ARG);
+        params.backend = 1;
+        params.name_len = 97;
+        assert_eq!(sv_open_transport(&params, &mut id), ARG);
+        assert_eq!(sv_open_transport(ptr::null(), &mut id), ARG);
+        assert_eq!(id, 42);
+    }
+}
+
+#[test]
+fn private_transports_slide_and_isolate_snapshots() {
+    for backend in [1, 2, 3, 4] {
+        let mut p = transport::Params::shm(None).unwrap();
+        p.backend = backend;
+        let mut c = 0;
+        let mut snapshot = metrics::Snapshot::default();
+        // SAFETY: all stack inputs, outputs and arrays live through the calls.
+        unsafe {
+            let rc = sv_open_transport(&p, &mut c);
+            if backend == 3 && !cfg!(windows) {
+                assert_eq!(rc, UNSUPPORTED);
+                continue;
+            }
+            assert_eq!(rc, 0);
+            let mut qp = 0;
+            let mut cq = 0;
+            let mut wr = Wr {
+                opcode: 15,
+                compare_add: 1,
+                len: 8,
+                ..Default::default()
+            };
+            assert_eq!(sv_create_cq(c, 128, &mut cq), 0);
+            assert_eq!(sv_create_qp(c, cq, cq, &mut qp), 0);
+            assert_eq!(sv_reg_mr(c, 512, 1, &mut wr.local_mr), 0);
+            assert_eq!(sv_reg_remote_mr(c, 8, 8, &mut wr.remote_mr), 0);
+            let batch: [Wr; 64] = std::array::from_fn(|i| Wr {
+                wr_id: i as u64,
+                local_offset: i as u64 * 8,
+                ..wr
+            });
+            assert_eq!(sv_post_send_sliding(c, qp, batch.as_ptr(), 64, 0), ARG);
+            assert_eq!(sv_post_send_sliding(c, qp, batch.as_ptr(), 64, 33), ARG);
+            assert_eq!(sv_post_send_sliding(c, qp, batch.as_ptr(), 64, 8), 0);
+            let mut values = [0u64; 64];
+            assert_eq!(
+                sv_mr_read(c, wr.local_mr, 0, values.as_mut_ptr().cast(), 512),
+                0
+            );
+            assert!(values.into_iter().eq(0..64));
+            assert_eq!(sv_get_metrics(c, qp, &mut snapshot), 0);
+            assert!(
+                snapshot.tx_packets >= 64 && snapshot.rx_packets >= 64 && snapshot.rtt_samples > 0
+            );
+            let tx = snapshot.tx_bytes;
+            assert_eq!(sv_get_metrics(c, cq, &mut snapshot), HANDLE);
+            assert_eq!(snapshot.tx_bytes, tx);
+            assert_eq!(sv_get_metrics(c, 0, &mut snapshot), 0);
+            assert!(snapshot.tx_bytes > tx);
+            assert_eq!(sv_close(c), 0);
+            assert_eq!(sv_get_metrics(c, qp, &mut snapshot), HANDLE);
+        }
+    }
+}

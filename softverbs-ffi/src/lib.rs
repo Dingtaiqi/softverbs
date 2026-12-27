@@ -3,9 +3,11 @@
 //! enums, references, fat pointers or addresses of heap objects as handles.
 #![deny(unsafe_op_in_unsafe_fn)]
 mod cq;
+mod metrics;
 mod session;
 #[cfg(test)]
 mod tests;
+mod transport;
 
 use soft_rdma_core::{
     Access, Status,
@@ -25,6 +27,7 @@ const HANDLE: i32 = -2;
 const TIMEOUT: i32 = -3;
 const IO: i32 = -4;
 const PANIC: i32 = -5;
+const UNSUPPORTED: i32 = -6;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -125,9 +128,10 @@ extern "C" fn sv_strerror(code: i32) -> *const c_char {
         7 => c"bad opcode",
         ARG => c"invalid argument",
         HANDLE => c"invalid, closed or foreign handle",
-        TIMEOUT => c"completion queue wait timed out",
+        TIMEOUT => c"operation timed out",
         IO => c"transport failure",
         PANIC => c"internal panic",
+        UNSUPPORTED => c"unsupported transport",
         _ => c"unknown status",
     }
     .as_ptr()
@@ -197,6 +201,27 @@ unsafe extern "C" fn sv_open_shm(p: *const c_char, len: u32, out: *mut Id) -> i3
 unsafe extern "C" fn sv_serve_shm(p: *const c_char, len: u32, bits: u32) -> i32 {
     // SAFETY: caller provides len readable name bytes.
     api(|| session::serve(unsafe { name(p, len) }?, access(bits)?))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sv_open_transport(params: *const transport::Params, out: *mut Id) -> i32 {
+    // SAFETY: caller provides a fully initialized description and output slot.
+    api(|| unsafe { output(out, || session::connect(&input(params, 1, 1)?[0])) })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sv_serve_transport(params: *const transport::Params, bits: u32) -> i32 {
+    api(|| {
+        // SAFETY: copy the caller's description before the blocking call.
+        let endpoint = unsafe { input(params, 1, 1)?[0] };
+        endpoint.serve(access(bits)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sv_get_metrics(ctx: Id, qp: Id, out: *mut metrics::Snapshot) -> i32 {
+    // SAFETY: out holds one writable snapshot until return.
+    api(|| unsafe { output(out, || session::with(ctx, |s, _| s.metrics(qp))) })
 }
 
 #[unsafe(no_mangle)]
@@ -314,6 +339,24 @@ unsafe extern "C" fn sv_post_send_batch(ctx: Id, qp: Id, wrs: *const Wr, count: 
         // SAFETY: caller provides count initialized WRs.
         let batch = unsafe { input(wrs, count, DEPTH)? };
         session::with(ctx, |s, _| s.send(qp, batch, None))
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sv_post_send_sliding(
+    ctx: Id,
+    qp: Id,
+    wrs: *const Wr,
+    count: u32,
+    depth: u32,
+) -> i32 {
+    api(|| {
+        if !(1..=soft_rdma_net::v2::MAX_INFLIGHT as u32).contains(&depth) {
+            return Err(ARG);
+        }
+        // SAFETY: caller supplies count complete work requests.
+        let batch = unsafe { input(wrs, count, DEPTH)? };
+        session::with(ctx, |s, _| s.send_sliding(qp, batch, depth as usize))
     })
 }
 

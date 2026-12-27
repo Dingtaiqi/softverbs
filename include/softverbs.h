@@ -29,7 +29,7 @@ enum sv_status {
     SV_OK = 0, SV_LOCAL_ACCESS = 1, SV_REMOTE_ACCESS = 2, SV_INVALID_STATE = 3,
     SV_RNR = 4, SV_LOCAL_LENGTH = 5, SV_QUEUE_FULL = 6, SV_BAD_OPCODE = 7,
     SV_INVALID_ARGUMENT = -1, SV_INVALID_HANDLE = -2, SV_TIMEOUT = -3,
-    SV_IO = -4, SV_PANIC = -5
+    SV_IO = -4, SV_PANIC = -5, SV_UNSUPPORTED = -6
 };
 enum sv_access {
     SV_LOCAL_WRITE = 1, SV_REMOTE_READ = 2, SV_REMOTE_WRITE = 4,
@@ -85,6 +85,44 @@ int32_t sv_serve_shm(const char *name, uint32_t name_len, uint32_t access);
 int32_t sv_open_shm(const char *name, uint32_t name_len, sv_context *out);
 int32_t sv_close(sv_context ctx);
 
+/* V4 extensions preserve the v1 calls and their struct layouts. Zero the
+ * entire description before assigning fields. IPv4 is four octets in wire
+ * order (e.g. {127,0,0,1}), ports are host order. No DNS or hidden TCP
+ * rendezvous. Each server invocation accepts one SRD2 session.
+ *
+ * SV_PRIVATE: client only, leave all addresses, ports and name_len zero.
+ * A peer thread runs on a real loopback pair of the chosen backend.
+ * Otherwise SHM needs name and name_len, just as sv_open_shm.
+ * UDP and RIO both require local and peer endpoints, swapped on the other end.
+ * TCP server specifies only local, client only peer. timeout_ms is for TCP
+ * accept/connect only, 0 means 5000 ms, otherwise 1..60000. All modes use
+ * SRD2's existing heartbeat and operation timeouts once connected.
+ * Use matching SV_NO_CC settings at both ends for a fixed-window run. */
+enum sv_backend { SV_SHM = 1, SV_UDP = 2, SV_RIO = 3, SV_TCP = 4 };
+enum sv_transport_flags { SV_PRIVATE = 1, SV_NO_CC = 2 };
+typedef struct sv_transport {
+    uint32_t backend, flags;
+    uint8_t local_ipv4[4], peer_ipv4[4];
+    uint16_t local_port, peer_port;
+    uint32_t name_len;
+    char name[96];
+    uint32_t timeout_ms, reserved;
+} sv_transport;
+int32_t sv_open_transport(const sv_transport *params, sv_context *out);
+int32_t sv_serve_transport(const sv_transport *params, uint32_t access);
+
+/* Snapshot of this endpoint. Pass qp=0 for session totals and last active
+ * QP's controller. Byte totals include SRD2 headers, ACKs and retries.
+ * RTT ranks use the most recent 4096 unambiguous fragment samples.
+ * rate_bps is the congestion controller's estimate, not application goodput. */
+typedef struct sv_metrics {
+    uint64_t tx_bytes, rx_bytes, tx_packets, rx_packets;
+    uint64_t retransmits, sacks, sack_hits, atomic_replays;
+    uint64_t cwnd, rate_bps, cc_decreases, rtt_samples;
+    uint64_t rtt_p50_us, rtt_p95_us, rtt_p99_us, rtt_p999_us;
+} sv_metrics;
+int32_t sv_get_metrics(sv_context ctx, sv_qp qp, sv_metrics *out);
+
 /* Separate zeroed local and peer allocations. All offsets are in bytes.
  * Copy at most SV_MAX_TRANSFER per call. sv_mr_write needs SV_LOCAL_WRITE.
  * Remote access goes through work requests. A posted receive pins its MR. */
@@ -114,6 +152,10 @@ int32_t sv_destroy_qp(sv_context ctx, sv_qp qp);
 int32_t sv_post_send(sv_context ctx, sv_qp qp, const sv_wr *wr);
 int32_t sv_post_recv(sv_context ctx, sv_qp qp, const sv_wr *wr);
 int32_t sv_post_send_batch(sv_context ctx, sv_qp qp, const sv_wr *wrs, uint32_t count);
+/* 1..64 independent WRs, each up to 4 MiB, issue depth 1..32.
+ * Snapshot inputs at submission. Do not depend on earlier local outputs. */
+int32_t sv_post_send_sliding(sv_context ctx, sv_qp qp, const sv_wr *wrs,
+                             uint32_t count, uint32_t depth);
 int32_t sv_post_recv_batch(sv_context ctx, sv_qp qp, const sv_wr *wrs, uint32_t count);
 
 /* One WR, 1..32 entries. Send SGEs replace the local MR and offset and
