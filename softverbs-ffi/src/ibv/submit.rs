@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Checked caller ranges are translated to local staging SGEs and peer
 //! mirrors. Actual SEND, WRITE, READ and atomics execute on SRD2. A receive
 //! completion becomes visible only after the peer's returned bytes have

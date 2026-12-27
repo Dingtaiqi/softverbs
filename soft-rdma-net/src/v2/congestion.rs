@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Sender-side RTT gradient feedback. The bound is in unacknowledged
 //! fragments, shared by every independent message on the same QP.
 use super::{MAX_INFLIGHT, wire::CHUNK};

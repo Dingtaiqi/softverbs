@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! The CLI publishes structured snapshots only on stdout. Child diagnostics,
 //! resource accounting and verification notices continue to use stderr.
 use super::*;

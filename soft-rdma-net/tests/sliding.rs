@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Exercise actual packet order, not just the credit bookkeeping counters.
 use soft_rdma_core::{Access, Opcode::*, Status, WorkRequest, verbs::MAX_TRANSFER};
 use soft_rdma_net::{

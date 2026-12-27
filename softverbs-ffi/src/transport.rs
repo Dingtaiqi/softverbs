@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! A fixed-layout transport description, with no implicit DNS resolution and
 //! no borrowed endpoint after open. Private sessions use the selected transport
 //! on both sides of an actual SRD2 connection, including Windows RIO.

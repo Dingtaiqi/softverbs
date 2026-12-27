@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #ifndef SOFTVERBS_IBV_H
 #define SOFTVERBS_IBV_H
 /* Small C99 source adapter for softverbs RC sessions, not the binary ABI of
