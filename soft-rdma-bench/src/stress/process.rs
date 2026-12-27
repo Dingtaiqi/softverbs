@@ -169,7 +169,20 @@ fn link(io: Box<dyn Transport>, inject: bool) -> (Link, Option<Shared>) {
     )
 }
 
-pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::Result<()> {
+pub(crate) fn worker(
+    backend: &str,
+    port: &str,
+    peer: &str,
+    mode: &str,
+    cc: &str,
+) -> io::Result<()> {
+    let config = v2::Config {
+        congestion_control: match cc {
+            "on" => true,
+            "off" => false,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        },
+    };
     let mut control =
         TcpStream::connect_timeout(&local(parse(port)?).into(), Duration::from_secs(4))?;
     let io: Box<dyn Transport> = match backend {
@@ -187,11 +200,11 @@ pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::R
     let (endpoint, stats) = link(io, mode == "inject");
     let result = if mode == "atomic" {
         let (io, faults) = chaos::wrap(endpoint, true);
-        let result = v2::serve(io, Access::ALL)?;
+        let result = v2::serve_with(io, Access::ALL, config)?;
         faults.validate(true, &result)?;
         result
     } else {
-        v2::serve(endpoint, Access::ALL)?
+        v2::serve_with(endpoint, Access::ALL, config)?
     };
     if let Some(f) = stats {
         f.lock().unwrap().validate()?;
@@ -205,14 +218,16 @@ pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::R
         validate_recovery(&result)?;
     }
     println!(
-        "{} {} {} {} {} {} {result:?}",
+        "{} {} {} {} {} {} {} {result:?}",
         result.operations,
         result.receives,
         result.peak_batch,
         result.batches,
         result.inflight_requests,
-        result.inflight_windows
+        result.inflight_windows,
+        result.credit_refills
     );
+    println!("{}", result.metrics.to_json());
     Ok(())
 }
 
@@ -221,6 +236,7 @@ pub(super) struct Peer {
     cut: Option<Cut>,
     faults: Option<Shared>,
     pub atomic: Option<chaos::Faults>,
+    config: v2::Config,
 }
 
 impl Drop for Peer {
@@ -234,12 +250,25 @@ impl Drop for Peer {
 
 impl Peer {
     pub fn connect(backend: &str, inject: bool, cut: Option<Cut>) -> io::Result<(Self, Client)> {
-        Self::spawn(backend, if inject { "inject" } else { "normal" }, cut)
+        Self::spawn(
+            backend,
+            if inject { "inject" } else { "normal" },
+            cut,
+            v2::Config::default(),
+        )
     }
-    pub fn chaos(backend: &str) -> io::Result<(Self, Client)> {
-        Self::spawn(backend, "atomic", None)
+    pub fn configured(backend: &str, config: v2::Config) -> io::Result<(Self, Client)> {
+        Self::spawn(backend, "normal", None, config)
     }
-    fn spawn(backend: &str, mode: &str, cut: Option<Cut>) -> io::Result<(Self, Client)> {
+    pub fn chaos(backend: &str, config: v2::Config) -> io::Result<(Self, Client)> {
+        Self::spawn(backend, "atomic", None, config)
+    }
+    fn spawn(
+        backend: &str,
+        mode: &str,
+        cut: Option<Cut>,
+        config: v2::Config,
+    ) -> io::Result<(Self, Client)> {
         let listener = TcpListener::bind(local(0))?;
         let name = super::super::unique();
         let mapping = if backend == "shm" {
@@ -264,6 +293,11 @@ impl Peer {
                 &listener.local_addr()?.port().to_string(),
                 &address,
                 mode,
+                if config.congestion_control {
+                    "on"
+                } else {
+                    "off"
+                },
             ])
             .stdout(Stdio::piped())
             .stdin(Stdio::null())
@@ -273,6 +307,7 @@ impl Peer {
             cut,
             faults: None,
             atomic: None,
+            config,
         };
         let start = Instant::now();
         listener.set_nonblocking(true)?;
@@ -315,13 +350,13 @@ impl Peer {
         let client = if mode == "atomic" {
             let (io, faults) = chaos::wrap(endpoint, false);
             self.atomic = Some(faults);
-            Client::connect(io)?
+            Client::connect_with(io, self.config)?
         } else {
-            Client::connect(endpoint)?
+            Client::connect_with(endpoint, self.config)?
         };
         Ok((self, client))
     }
-    pub fn verify(mut self, stats: &v2::Stats, verbose: bool) -> io::Result<()> {
+    pub fn verify(mut self, stats: &v2::Stats, verbose: bool) -> io::Result<String> {
         let start = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait()? {
@@ -348,20 +383,30 @@ impl Peer {
             .read_to_string(&mut report)?;
         check(
             report.starts_with(&format!(
-                "{} {} {} {} {} {} ",
+                "{} {} {} {} {} {} {} ",
                 stats.operations,
                 stats.receives,
                 stats.peak_batch,
                 stats.batches,
                 stats.inflight_requests,
-                stats.inflight_windows
+                stats.inflight_windows,
+                stats.credit_refills
             )),
             "peer completion totals differ",
         )?;
+        let (status, metrics) = report
+            .trim()
+            .split_once('\n')
+            .ok_or(ErrorKind::InvalidData)?;
+        let metrics = metrics.trim();
+        check(
+            metrics.starts_with('{') && metrics.ends_with('}'),
+            "missing peer metrics",
+        )?;
         if verbose {
-            eprintln!("peer_pid={} peer={}", self.child.id(), report.trim());
+            eprintln!("peer_pid={} peer={}", self.child.id(), status.trim());
         }
-        Ok(())
+        Ok(metrics.to_owned())
     }
     pub fn crash(&mut self) -> io::Result<()> {
         self.child.kill()?;

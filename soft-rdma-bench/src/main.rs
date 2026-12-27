@@ -275,10 +275,16 @@ struct Stats {
     mpps: f64,
 }
 
-const HELP:&str="soft-rdma-bench chaos <shm|udp|rio|tcp>
+const HELP:&str="soft-rdma-bench --metrics-json    (default: inflight shm 4096 8 64)
+soft-rdma-bench cc-sim [count] [--metrics-json]
+soft-rdma-bench chaos <shm|udp|rio|tcp>
 soft-rdma-bench idle [milliseconds]
 soft-rdma-bench session-idle <shm|udp|rio|tcp> <milliseconds>
-soft-rdma-bench inflight <shm|udp|rio|tcp> <count> <qd> [bytes]
+soft-rdma-bench inflight <shm|udp|rio|tcp> <count> <qd> [bytes] [--small-bytes N]
+    Independent WRs up to 4194304 bytes, QD 1,8,16,32. Optional N alternates sizes
+    between successive data operations (each followed by a same-size READ).
+    inflight, pipeline, soak and chaos accept --no-cc and --metrics-json.
+    --no-cc selects the fixed fragment window at both endpoints.
 soft-rdma-bench pipeline <shm|udp|rio|tcp> <count> <qd> [bytes]
 soft-rdma-bench soak <shm|udp|rio|tcp> <count> [bytes] [qps]
 soft-rdma-bench regress <shm|udp|rio|tcp>
@@ -297,21 +303,25 @@ fn socket(backend: &str, local: &str, peer: &str) -> io::Result<Socket> {
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let (options, words) = stress::Options::parse(&words)?;
     match words.as_slice() {
         ["--help"] | ["-h"] | [] => println!("{HELP}"),
-        ["v2-peer", backend, port, addr, mode] => stress::worker(backend, port, addr, mode)?,
+        ["v2-peer", backend, port, addr, mode, cc] => {
+            stress::worker(backend, port, addr, mode, cc)?
+        }
+        ["cc-sim", rest @ ..] => stress::simulate(rest, options.json)?,
         [
             mode @ ("pipeline" | "inflight"),
             backend,
             count,
             qd,
             rest @ ..,
-        ] => stress::pipeline(mode, backend, count, qd, rest)?,
-        ["chaos", backend] => stress::chaos(backend)?,
+        ] => stress::pipeline(mode, backend, count, qd, rest, options)?,
+        ["chaos", backend] => stress::chaos(backend, options)?,
         ["session-idle", backend, ms] => stress::session_idle(backend, ms)?,
         ["idle"] => idle::measure(1000)?,
         ["idle", ms] => idle::measure(ms.parse().map_err(|_| io::ErrorKind::InvalidInput)?)?,
-        ["soak", backend, count, rest @ ..] => stress::soak(backend, count, rest)?,
+        ["soak", backend, count, rest @ ..] => stress::soak(backend, count, rest, options)?,
         ["regress", backend] => stress::regress(backend)?,
         ["verify"] => {
             verify::shm()?;

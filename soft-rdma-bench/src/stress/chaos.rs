@@ -133,14 +133,14 @@ impl Faults {
     }
 }
 
-pub(crate) fn chaos(backend: &str) -> io::Result<()> {
+pub(crate) fn chaos(backend: &str, opts: Options) -> io::Result<()> {
     warm(backend, 1)?;
-    resources::measure(|| exercise(backend))
+    resources::measure(|| exercise(backend, opts))
 }
 
-fn exercise(backend: &str) -> io::Result<()> {
+fn exercise(backend: &str, opts: Options) -> io::Result<()> {
     use Opcode::*;
-    let (peer, c) = Peer::chaos(backend)?;
+    let (peer, c) = Peer::chaos(backend, opts.config)?;
     let trace = peer.atomic.as_ref().unwrap();
     let mut q = c.open()?;
     check(q.id() == 1, "chaos QP number")?;
@@ -243,6 +243,7 @@ fn exercise(backend: &str) -> io::Result<()> {
         data[..8] == value.to_le_bytes() && &data[8..] == b"exactly1",
         "wrong final bytes",
     )?;
+    let queue = (q.id(), q.metrics());
     q.close()?;
     c.deregister(r.rkey)?;
     reg.deregister(m).map_err(status)?;
@@ -256,7 +257,14 @@ fn exercise(backend: &str) -> io::Result<()> {
         "execution count mismatch",
     )?;
     trace.validate(false, &stats)?;
-    peer.verify(&stats, true)?;
+    let remote = peer.verify(&stats, true)?;
+    if opts.json {
+        let workload = format!(
+            r#""atomic_old_values":65,"cas_miss":1,"immediate_cqe":1,"final_word":{value},"verified":true"#
+        );
+        report::metrics(backend, "chaos", opts, &stats, &remote, &[queue], &workload);
+        return Ok(());
+    }
     println!(
         "PASS backend={backend} request_loss=4 response_loss=4 ack_loss=4 reordered=4 duplicated=8 atomic_old_values=65 cas_miss=1 immediate_cqe=1 final_word={value} operations=69"
     );

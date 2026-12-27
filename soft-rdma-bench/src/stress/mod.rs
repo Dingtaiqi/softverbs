@@ -4,6 +4,8 @@ pub(super) use chaos::chaos;
 mod pipeline;
 pub(super) use pipeline::pipeline;
 mod process;
+mod report;
+pub(super) use report::{Options, simulate};
 mod resources;
 use super::{check, status};
 use process::Peer;
@@ -158,11 +160,16 @@ struct Run<'a> {
     qps: usize,
     inject: bool,
     verbose: bool,
+    opts: Options,
 }
 
 impl Run<'_> {
     fn run(&self) -> io::Result<()> {
-        let (peer, client) = Peer::connect(self.backend, self.inject, None)?;
+        let (peer, client) = if self.inject {
+            Peer::connect(self.backend, true, None)?
+        } else {
+            Peer::configured(self.backend, self.opts.config)?
+        };
         if self.inject {
             thread::sleep(Duration::from_millis(550));
         }
@@ -194,7 +201,11 @@ impl Run<'_> {
             all.extend(samples);
             completed.push(task);
         }
+        let mut queues = Vec::new();
         for task in completed {
+            if self.opts.json && self.verbose {
+                queues.push((task.q.id(), task.q.metrics()));
+            }
             task.close()?;
         }
         let stats = client.finish()?;
@@ -205,7 +216,7 @@ impl Run<'_> {
         if self.inject {
             validate_recovery(&stats)?;
         }
-        peer.verify(&stats, self.verbose)?;
+        let remote = peer.verify(&stats, self.verbose)?;
         resources::released()?;
         if self.verbose {
             eprintln!(
@@ -215,7 +226,25 @@ impl Run<'_> {
                 self.count / 2,
                 self.qps
             );
-            self.csv(&all, elapsed.as_secs_f64());
+            if self.opts.json {
+                let workload = format!(
+                    r#""iterations":{},"bytes":{},"seconds":{:.6},"verified":true"#,
+                    self.count,
+                    self.count * self.size,
+                    elapsed.as_secs_f64()
+                );
+                report::metrics(
+                    self.backend,
+                    "soak",
+                    self.opts,
+                    &stats,
+                    &remote,
+                    &queues,
+                    &workload,
+                );
+            } else {
+                self.csv(&all, elapsed.as_secs_f64());
+            }
         }
         Ok(())
     }
@@ -260,11 +289,12 @@ fn warm(backend: &str, qps: usize) -> io::Result<()> {
         qps,
         inject: false,
         verbose: false,
+        opts: Options::default(),
     }
     .run()
 }
 
-pub(super) fn soak(backend: &str, count: &str, rest: &[&str]) -> io::Result<()> {
+pub(super) fn soak(backend: &str, count: &str, rest: &[&str], opts: Options) -> io::Result<()> {
     let size = parse(rest.first().unwrap_or(&"256"))?;
     let qps = parse(rest.get(1).unwrap_or(&"4"))?;
     let count: usize = parse(count)?;
@@ -285,6 +315,7 @@ pub(super) fn soak(backend: &str, count: &str, rest: &[&str]) -> io::Result<()> 
             qps,
             inject: false,
             verbose: true,
+            opts,
         }
         .run()
     })
@@ -364,6 +395,7 @@ pub(super) fn regress(backend: &str) -> io::Result<()> {
             qps: 1,
             inject: true,
             verbose: true,
+            opts: Options::default(),
         }
         .run()?;
         crash(backend, false)?;

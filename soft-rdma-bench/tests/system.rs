@@ -202,7 +202,7 @@ fn idle_session_is_alive_before_and_after_cpu_measurement() {
 }
 
 #[test]
-fn independent_windows_count_messages_and_preserve_short_tails() {
+fn sliding_submissions_check_every_credit_and_preserve_short_tails() {
     for (backend, depth) in [
         ("shm", "1"),
         ("shm", "8"),
@@ -213,7 +213,13 @@ fn independent_windows_count_messages_and_preserve_short_tails() {
     ] {
         let (csv, log) = run_with_log(&["inflight", backend, "520", depth, "2049"]);
         let qd: usize = depth.parse().unwrap();
-        let windows = 65usize.div_ceil(qd) * 8;
+        // Two full 256-WR submissions and one short 8-WR tail, at every QD.
+        let windows = 3;
+        let refills = 520 - 2 * qd - 8usize.min(qd);
+        assert!(
+            log.contains(&format!("credit_refills: {refills},")),
+            "{log}"
+        );
         assert!(
             log.contains("peak_pending: 1, peak_batch: 1, batches: 0"),
             "{log}"
@@ -241,10 +247,18 @@ fn independent_windows_count_messages_and_preserve_short_tails() {
                 [backend, "inflight", "1", depth, depth, opcode]
             );
             assert_eq!(fields[6].parse::<usize>().unwrap(), n);
-            assert_eq!(
-                fields[7].parse::<usize>().unwrap(),
-                (windows / 8) * (n / 65)
-            );
+            assert_eq!(fields[7].parse::<usize>().unwrap(), windows);
+            let len = if matches!(opcode, "cas" | "faa") {
+                8
+            } else {
+                2049
+            };
+            let bytes = if opcode == "mixed" {
+                65 * (2049 * 6 + 16)
+            } else {
+                n * len
+            };
+            assert_eq!(fields[8].parse::<usize>().unwrap(), bytes);
             let times: Vec<f64> = fields[10..15].iter().map(|s| s.parse().unwrap()).collect();
             assert!(times.is_sorted() && times[0] > 0.);
             assert_eq!(fields[17], "0");

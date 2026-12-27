@@ -1,0 +1,138 @@
+//! The CLI publishes structured snapshots only on stdout. Child diagnostics,
+//! resource accounting and verification notices continue to use stderr.
+use super::*;
+use v2::{Config, Metrics, simulation};
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Options {
+    pub json: bool,
+    pub config: Config,
+    pub small: Option<usize>,
+}
+
+impl Options {
+    pub(crate) fn parse<'a>(args: &[&'a str]) -> io::Result<(Self, Vec<&'a str>)> {
+        let mut options = Self::default();
+        let mut positional = Vec::new();
+        let mut words = args.iter().copied();
+        while let Some(word) = words.next() {
+            match word {
+                "--metrics-json" => options.json = true,
+                "--no-cc" => options.config.congestion_control = false,
+                "--small-bytes" => {
+                    check(options.small.is_none(), "duplicate --small-bytes")?;
+                    options.small = Some(parse(words.next().ok_or(io::ErrorKind::InvalidInput)?)?);
+                }
+                _ => positional.push(word),
+            }
+        }
+        if positional.is_empty() && options.json {
+            positional.extend(["inflight", "shm", "4096", "8", "64"]);
+        }
+        let cmd = positional.first().copied().unwrap_or_default();
+        check(
+            options.small.is_none() || cmd == "inflight",
+            "--small-bytes requires inflight",
+        )?;
+        if !matches!(cmd, "inflight" | "pipeline" | "soak" | "chaos") {
+            check(
+                options.config.congestion_control,
+                "--no-cc requires inflight, pipeline, soak or chaos",
+            )?;
+            check(
+                !options.json || cmd == "cc-sim",
+                "--metrics-json requires inflight, pipeline, soak, chaos or cc-sim",
+            )?;
+        }
+        Ok((options, positional))
+    }
+}
+
+/// Called after both endpoints completed FIN and verified operation totals.
+/// Queue handles are sampled at the end of the workload and before teardown.
+pub(super) fn metrics(
+    backend: &str,
+    mode: &str,
+    opts: Options,
+    stats: &v2::Stats,
+    peer: &str,
+    queues: &[(u32, Metrics)],
+    workload: &str,
+) {
+    let qps = queues
+        .iter()
+        .map(|(id, m)| format!(r#"{{"id":{id},"metrics":{}}}"#, m.to_json()))
+        .collect::<Vec<_>>()
+        .join(",");
+    // Mode and backend names come from fixed CLI match arms. All variable
+    // fields are numeric or booleans emitted by this binary or its child.
+    println!(
+        r#"{{"backend":"{backend}","mode":"{mode}","congestion_control":{},"operations":{},"receives":{},"credit_refills":{},"inflight_windows":{},"session":{},"peer":{peer},"qps":[{qps}],"workload":{{{workload}}}}}"#,
+        opts.config.congestion_control,
+        stats.operations,
+        stats.receives,
+        stats.credit_refills,
+        stats.inflight_windows,
+        stats.metrics.to_json()
+    );
+}
+
+pub(crate) fn simulate(args: &[&str], json: bool) -> io::Result<()> {
+    let count: usize = match args {
+        [] => 100_000,
+        [n] => parse(n)?,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    check(
+        (1..=10_000_000).contains(&count),
+        "cc-sim takes 1..10000000 messages",
+    )?;
+    let mut rows = Vec::with_capacity(simulation::SCENARIOS.len() * 2);
+    if !json {
+        println!(
+            "scenario,cc,completed,retransmits,retransmit_pct,drops,reordered,throughput_mbps,throughput_cv,p50_us,p95_us,p99_us,p99_9_us,min_cwnd,final_cwnd"
+        );
+    }
+    for scenario in simulation::SCENARIOS {
+        for enabled in [false, true] {
+            let r = simulation::run(scenario, enabled, count)?;
+            let cc = if enabled { "on" } else { "off" };
+            // Share of attempts, including retries in the denominator.
+            let retry_pct =
+                100.0 * r.retransmits as f64 / (r.completed as u64 + r.retransmits) as f64;
+            check(
+                r.completed == count
+                    && r.throughput_mbps.is_finite()
+                    && r.throughput_cv.is_finite(),
+                "invalid simulation report",
+            )?;
+            if json {
+                rows.push(format!(r#"{{"scenario":"{scenario}","congestion_control":{enabled},"completed":{},"retransmits":{},"retransmit_pct":{retry_pct:.8},"drops":{},"reordered":{},"throughput_mbps":{:.6},"throughput_cv":{:.8},"p50_us":{},"p95_us":{},"p99_us":{},"p99_9_us":{},"min_cwnd":{},"final_cwnd":{}}}"#,
+                    r.completed,r.retransmits,r.drops,r.reordered,r.throughput_mbps,r.throughput_cv,r.p50_us,r.p95_us,r.p99_us,r.p999_us,r.min_cwnd,r.final_cwnd));
+            } else {
+                println!(
+                    "{scenario},{cc},{},{},{retry_pct:.8},{},{},{:.6},{:.8},{},{},{},{},{},{}",
+                    r.completed,
+                    r.retransmits,
+                    r.drops,
+                    r.reordered,
+                    r.throughput_mbps,
+                    r.throughput_cv,
+                    r.p50_us,
+                    r.p95_us,
+                    r.p99_us,
+                    r.p999_us,
+                    r.min_cwnd,
+                    r.final_cwnd
+                );
+            }
+        }
+    }
+    if json {
+        println!(
+            r#"{{"mode":"cc-sim","sample_period_ms":10,"fragment_bytes":1200,"scenarios":[{}]}}"#,
+            rows.join(",")
+        );
+    }
+    Ok(())
+}
