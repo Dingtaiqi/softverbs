@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[workspace]
+resolver = "3"
+
+[package]
+name = "softverbs-protocol-check"
+version = "0.3.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.release]
+overflow-checks = true
+
+[dependencies]
+soft-rdma-core = { path = "../soft-rdma-core" }
+crc32fast = "=1.5.0"
