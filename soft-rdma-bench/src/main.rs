@@ -274,7 +274,8 @@ struct Stats {
     mpps: f64,
 }
 
-const HELP:&str="soft-rdma-bench soak <shm|udp|rio|tcp> <count> [bytes] [qps]
+const HELP:&str="soft-rdma-bench pipeline <shm|udp|rio|tcp> <count> <qd> [bytes]
+soft-rdma-bench soak <shm|udp|rio|tcp> <count> [bytes] [qps]
 soft-rdma-bench regress <shm|udp|rio|tcp>
 soft-rdma-bench verify [shm|udp|rio]
 soft-rdma-bench run <shm|shm-copy|udp|rio|tcp> <write_lat|read_lat|send_lat|write_bw> <bytes> <iterations>
@@ -294,6 +295,7 @@ fn main() -> io::Result<()> {
     match words.as_slice() {
         ["--help"] | ["-h"] | [] => println!("{HELP}"),
         ["v2-peer", backend, port, addr, mode] => stress::worker(backend, port, addr, mode)?,
+        ["pipeline", backend, count, qd, rest @ ..] => stress::pipeline(backend, count, qd, rest)?,
         ["soak", backend, count, rest @ ..] => stress::soak(backend, count, rest)?,
         ["regress", backend] => stress::regress(backend)?,
         ["verify"] => {

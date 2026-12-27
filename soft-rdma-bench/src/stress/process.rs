@@ -197,7 +197,10 @@ pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::R
     if mode == "inject" {
         validate_recovery(&result)?;
     }
-    println!("{} {} {result:?}", result.operations, result.receives);
+    println!(
+        "{} {} {} {} {result:?}",
+        result.operations, result.receives, result.peak_batch, result.batches
+    );
     Ok(())
 }
 
@@ -318,7 +321,10 @@ impl Peer {
             .unwrap()
             .read_to_string(&mut report)?;
         check(
-            report.starts_with(&format!("{} {} ", stats.operations, stats.receives)),
+            report.starts_with(&format!(
+                "{} {} {} {} ",
+                stats.operations, stats.receives, stats.peak_batch, stats.batches
+            )),
             "peer completion totals differ",
         )?;
         if verbose {

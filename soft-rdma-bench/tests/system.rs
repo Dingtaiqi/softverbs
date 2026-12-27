@@ -118,3 +118,43 @@ fn srd2_faults_and_process_exit() {
     }
     assert!(csv.contains("udp,fault,1,1048589,mixed,8,"));
 }
+
+#[test]
+fn pipeline_has_one_queue_and_true_batches_even_with_a_short_last_burst() {
+    for (backend, qd) in [
+        ("shm", "1"),
+        ("shm", "8"),
+        ("udp", "16"),
+        ("tcp", "32"),
+        #[cfg(windows)]
+        ("rio", "32"),
+    ] {
+        let (csv, log) = run_with_log(&["pipeline", backend, "520", qd, "257"]);
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().contains("peak_inflight"));
+        for (op, n) in [
+            ("mixed", 520),
+            ("write", 65),
+            ("read", 195),
+            ("send", 65),
+            ("write_imm", 65),
+            ("faa", 65),
+            ("cas", 65),
+        ] {
+            let cols: Vec<_> = lines.next().unwrap().split(',').collect();
+            assert_eq!(cols[..6], [backend, "pipeline", "1", qd, qd, op]);
+            assert_eq!(cols[6].parse::<usize>().unwrap(), n);
+            assert_eq!(
+                cols[7].parse::<usize>().unwrap(),
+                65usize.div_ceil(qd.parse().unwrap()) * (n / 65)
+            );
+            let quantiles: Vec<f64> = cols[10..15].iter().map(|s| s.parse().unwrap()).collect();
+            assert!(quantiles.is_sorted() && quantiles[0] > 0.);
+            assert!(cols[15].parse::<f64>().unwrap() > 0.);
+            assert_eq!(cols[17], "0");
+        }
+        assert!(lines.next().is_none());
+        assert!(log.contains("readbacks=195 send=65 imm=65 faa=65 cas=65"));
+        assert!(log.contains("resources_after="));
+    }
+}
