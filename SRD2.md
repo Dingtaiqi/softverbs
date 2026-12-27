@@ -479,6 +479,13 @@ is 15 seconds from the most recent forward progress. A subsequent ordinary
 message or new list can retire the prior list only after all replies have
 been processed.
 
+With independent width one, a data message has both credits even at the
+controller floor. In-order intermediate fragments can share one cumulative
+ACK per pair. Reordering, gap closure and duplicates trigger immediate ACKs.
+The final reply is acknowledged even for odd fragment counts. Multi-slot
+windows keep the per-fragment policy because another message may own the
+second credit. Ordinary requests are unaffected.
+
 The receive window accepts out-of-order fragments once. A contiguous prefix
 advances the window. The sender releases the acknowledged prefix and skips
 selectively acknowledged slots when individual timers expire. Initial timeout

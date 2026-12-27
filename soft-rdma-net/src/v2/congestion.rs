@@ -17,7 +17,7 @@ impl Default for Config {
     }
 }
 
-const FLOOR: usize = 2;
+pub(super) const FLOOR: usize = 2;
 const LOW_NS: u64 = 300_000;
 const HIGH_NS: u64 = 1_500_000;
 

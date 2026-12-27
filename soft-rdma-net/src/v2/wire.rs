@@ -16,6 +16,9 @@ const _: () = assert!((MAX_INFLIGHT_BYTES + 21).div_ceil(CHUNK) <= STRIDE as usi
 const HEADER: usize = 40;
 pub(super) const CHUNK: usize = 1200;
 const WINDOW: usize = 12;
+// A singleton stream can acknowledge consecutive fragments in pairs even
+// at the congestion floor. Multiple active messages share that same floor.
+const _: () = assert!(congestion::FLOOR >= 2);
 pub(super) const RTO_MS: u64 = 8;
 pub(super) const RETRIES: u8 = 8;
 pub(super) const PACKET: usize = HEADER + CHUNK;
@@ -885,7 +888,17 @@ impl Lane {
         // A completed request is implicitly acknowledged by its reliable reply.
         // A congestion cut can consume the last available credit when we
         // sample the RTT above. In that case ACK explicitly before waiting.
-        if self.base != chunks || (f.reply && (!refill_ack || self.flow.available() == 0)) {
+        // Only width one can rely on a second credit belonging to the same
+        // message. Never defer a selective ACK, a gap closure or the final
+        // reply ACK. Duplicate fragments take the immediate re-ACK path.
+        let pair_pending = f.width == 1
+            && self.base < chunks
+            && self.mask == 0
+            && f.i + 1 == self.base
+            && !self.base.is_multiple_of(2);
+        if !pair_pending
+            && (self.base != chunks || (f.reply && (!refill_ack || self.flow.available() == 0)))
+        {
             ack(self.base, self.mask).send(io, &[], stats, &self.flow)?;
         }
         if self.base < chunks {
@@ -1048,6 +1061,52 @@ mod boundary_tests {
             len: 1,
             i: 0,
             mask: 0,
+        }
+    }
+    #[test]
+    fn single_message_pairs_acks_but_never_waits_for_a_shared_credit_or_a_hole() {
+        fn receive(width: u8, order: &[usize]) -> Vec<(usize, u16)> {
+            let (mut io, mut stats) = (Capture::default(), Stats::default());
+            let mut lane = Lane {
+                width,
+                ..Lane::default()
+            };
+            let body = [0x36; CHUNK];
+            for &i in order {
+                let f = Frame {
+                    width,
+                    reply: true,
+                    len: CHUNK * 5,
+                    i,
+                    ..frame()
+                };
+                let complete = lane.accept(f, &body, &mut io, &mut stats).unwrap();
+                if i == 4 {
+                    assert_eq!(complete.unwrap(), body.repeat(5));
+                }
+            }
+            io.0.iter()
+                .map(|packet| {
+                    let (f, p) = Frame::decode(packet).unwrap();
+                    assert!(f.ack && !f.reply && p.is_empty());
+                    (f.i, f.mask)
+                })
+                .collect()
+        }
+        assert_eq!(receive(1, &[0, 1, 2, 3, 4]), [(2, 0), (4, 0), (5, 0)]);
+        assert_eq!(
+            receive(1, &[0, 0, 1, 3, 2, 4]),
+            [(1, 0), (2, 0), (2, 2), (4, 0), (5, 0)]
+        );
+        assert_eq!(
+            receive(1, &[2, 0, 1, 3, 4]),
+            [(0, 4), (1, 2), (3, 0), (4, 0), (5, 0)]
+        );
+        for width in [0, 2, 8, 16, 32] {
+            assert_eq!(
+                receive(width, &[0, 1, 2, 3, 4]),
+                [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]
+            );
         }
     }
     #[test]
