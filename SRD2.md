@@ -2,8 +2,9 @@
 
 SRD2 is a user-space protocol for trusted peers with a compatible software
 endpoint. It runs over connected IPv4 UDP, Windows Winsock RIO, a framed TCP
-stream or a private duplex named mapping. It provides no authentication,
-encryption, congestion control or hardware RoCE interoperability. Keep both
+stream or a private duplex named mapping. It implements software credit
+control and reliable ordering. It provides no authentication, encryption
+or hardware RoCE interoperability. Keep both
 endpoints and all shared pages on trusted networks and machines.
 
 ## Run the two-process checks
@@ -53,28 +54,41 @@ done
 ```
 
 `inflight BACKEND COUNT QD [BYTES]` and `pipeline BACKEND COUNT QD [BYTES]`
-accept a multiple of eight from 8 × QD to 10,000,000, QD in {1, 8, 16, 32}
-and 8–65,536 payload bytes, default 64. After a separate warmup of 16 × QD
-operations, the measured process pair uses one QP. Each round posts eight
-homogeneous bursts. The final round may contain fewer WRs per burst.
+accept a multiple of eight from 8 × QD to 10,000,000 and QD in {1, 8, 16, 32}.
+Payload defaults to 64 bytes. Independent WRs accept 8–4,194,304 bytes in
+the benchmark and aggregate bursts accept 8–65,536. A separate pair warms up
+with 16 × QD operations, using 4096 bytes for nominal sizes above 64 KiB.
+One measured process pair uses one QP.
 
-| Mode | One burst on a single QP | What the CSV reports as `peak_inflight` |
+| Mode | Submission | CSV `peak_inflight` |
 | --- | --- | --- |
-| `inflight` | Up to QD independent requests, each with its own response, PSNs and retry state | Maximum messages issued before starting to read responses |
-| `pipeline` | One aggregate request and one response covering up to QD WRs | Maximum WRs in one encoded batch |
+| `inflight` | A list of mixed, independently acknowledged WRs | Largest number of occupied message slots |
+| `pipeline` | An aggregate request and response for each homogeneous burst | Maximum WRs in one encoded batch |
 
-In `inflight` mode the client transmits an initial fragment window for every
-message before entering the receive loop. The peer can reply as soon as an
-ordered prefix is ready. The requester drains the window before starting
-the next burst. Keep the per-process diagnostics for independent evidence.
-`peak_pending` counts active QPs and remains one in these runs. Requester
-`peak_inflight` counts issued messages and responder
-`peak_unacked_replies` counts the most replies queued concurrently before
-their ACKs arrived. With reordering or different transport timing the latter
-can be lower. The endpoints compare the exact numbers of independent
-requests and windows and require zero data batches. At COUNT 1,000,000 and
-QD 32 this means 1,000,000 request/reply pairs and 31,256 windows, including
-eight short windows of eight WRs each.
+The independent workload submits `min(32, floor(96 MiB / (3 × BYTES)))`
+eight-WR cycles per list, shortened for the final remainder. The limits
+come from 64 posted receives and 96 MiB of distinct READ destinations.
+A full list contains 64–256 WRs. For each list the number of refills is
+`max(valid WRs − QD, 0)`. The count of lists is `inflight_windows` in the
+session and `windows` in the mixed CSV row. At 1,000,000 WRs, 64 B and QD 32,
+there are 3,907 lists and 874,976 refills. The 0.2 implementation drained
+31,256 short or full bursts for the same operation mix. Byte and operation
+counts match across versions, while receive provisioning and draining
+frequency differ.
+
+The payload options `--small-bytes N --large-every K` issue a full-size
+data/READ pair at zero-based pair positions divisible by K and N-byte pairs
+elsewhere. K defaults to two. At one million WRs, 4 MiB, N=64 and K=1024,
+367 of the 375,000 data pairs use 4 MiB. Including atomic operands, this
+checks 3,128,572,160 logical bytes. The corresponding JSON separates
+`large_p99_us` and `small_p99_us` plus P99.9. The two sizes share credits
+and ordering on the same QP.
+
+`peak_pending` counts active QPs. `peak_unacked_replies` is the largest
+number of response images held for acknowledgement. It can be below QD
+because of ACK timing, fragmentation and the congestion limit. Each
+endpoint checks the exact request, list and refill counts. Independent
+messages require zero aggregate batches.
 
 In `pipeline` mode the endpoints compare the number of batches and their
 maximum WR count (`peak_batch`). The protocol's independent message
@@ -99,9 +113,9 @@ For `inflight`, each message has its own timestamp immediately before its
 first transmission. Its sample ends after the submitting thread accepts
 its ordered result and scatters any returned bytes. This includes delays
 behind a missing earlier response and excludes initial input preparation,
-encoding and job handoff. The API returns the vector after the window
-drains. The CSV `windows` column counts bursts, and `iterations` counts
-individually timed WRs.
+encoding and job handoff. The API returns the vector after the entire
+list retires. The CSV `windows` column counts lists containing the opcode,
+and `iterations` counts individually timed WRs.
 
 For `pipeline`, the timer around `post_send_batch` includes encoding, worker handoff,
 reassembly, execution and result scatter. A burst exposes its completions
@@ -120,6 +134,68 @@ throughput. The `mixed` row is the total.
 The `errors` column records failed work completions. A nonzero count
 terminates the measurement, as do data mismatches, missing CQEs and
 transport failures. Only complete passing runs produce a full CSV.
+
+### RTT feedback and measurements
+
+By default both transmitters use a per-QP RTT-gradient controller. Pass
+`--no-cc` to use a fixed 32-fragment budget at both ends of a benchmark.
+The Rust equivalents are `Client::connect_with` and `serve_with` with
+`Config { congestion_control: false }`. For a live server-side view use
+`serve_observed` with a clone of a fresh `Observer`. Read its `metrics()`
+or `qp_metrics(id)`. The requester exposes `Client::metrics()` and
+`Queue::metrics()`.
+
+* Each clean ACK contributes one unambiguous fragment RTT. Retransmitted
+  or replayed fragments never supply the sample. The smoothed RTT has a
+  1/8 weight for the new observation. The minimum rises by at most about
+  one part in 4096 per sample and drops immediately on a smaller sample.
+* Once per window of samples, a smoothed RTT at least the larger of 1.5 ms
+  and three times the minimum cuts the budget to 3/4. Above the larger of
+  300 µs and 1.25 times the minimum, a rise exceeding one eighth of
+  `max(minimum, 300 µs)` cuts it to 7/8. Low or falling delay permits
+  additive recovery by one. Timeout halves the window once per recovery
+  interval. A cut never discards already sent fragments. The budget is
+  clamped to 2–32. The 12-fragment limit per message still applies.
+* `--metrics-json` writes JSON to stdout. Diagnostic evidence remains on
+  stderr. `tx_bytes` and `rx_bytes` include the SRD2 headers, ACKs and
+  retransmissions, excluding any TCP length prefix. `sacks` records
+  nonempty selective bitmaps and `sack_hits` counts newly acknowledged
+  fragments in those bitmaps. `atomic_replays` counts returned cached
+  atomic results. `cwnd` is a fragment count. `rate_bps` estimates
+  `cwnd × 1200 × 8 / smoothed_RTT_seconds`. The controller enforces a
+  window, without a separate pacing timer. Application throughput is
+  measured using the workload's own payload and elapsed time.
+* `rtt_samples` is cumulative. P50, P95, P99 and P99.9 use nearest rank
+  over the most recent 4096 samples rounded up to microseconds. The
+  session includes control traffic and reports the most recently updated
+  data QP's current window and rate. Per-QP counters exclude other QPs.
+  Polling counters issues no new wire requests.
+
+```sh
+soft-rdma-bench --metrics-json
+soft-rdma-bench inflight udp 1000000 32 4194304 --small-bytes 64 --large-every 1024 --metrics-json
+soft-rdma-bench inflight tcp 256 32 4194304 --no-cc --metrics-json
+soft-rdma-bench cc-sim 1000000
+soft-rdma-bench cc-sim 1000000 --metrics-json
+```
+
+The deterministic [simulator](soft-rdma-net/src/v2/simulation.rs) reuses
+the production controller, 1200-byte fragment size, retry counts and RTO
+schedule. Each row completes COUNT messages. At most 32 ordered results
+are outstanding. Link service normally takes 8 µs, propagation contributes
+100 µs and a queue above 1300 µs drops traffic. The loss case discards the
+first attempt at `seq % 509 == 127`. Reordering delays `seq % 17 == 3`
+by 500 µs. Jitter adds `(41 × seq + 17) % 231` µs. Burst raises service
+time to 80 µs for positions 128 through 383 of each 1024-message interval.
+Mixed combines all four schedules. The frame number fixes the fault
+schedule in both arms. Queueing losses can change with actual load.
+
+`retransmit_pct` is 100 × retries / (completed + retries).
+`throughput_cv` is the population standard deviation divided by the mean
+over completed payload per full 10 ms bucket. Latency includes retries
+and time waiting behind earlier gaps. The simulator models one link.
+Use `chaos` and `regress` to exercise real transport fault paths separately.
+Pure jitter or isolated packet loss may show little benefit from feedback.
 
 ### Replay and idle checks
 
@@ -271,8 +347,8 @@ See [the concurrent UDP integration test](soft-rdma-net/tests/srd2.rs) and
 | Active data QPs | 16 per session |
 | Receive and completion queues | 64 entries each per QP |
 | Ordinary fragment window | 12 fragments per QP and direction |
-| Independent message window | 1–32 WRs per QP, single SGE and up to 64 KiB per WR |
-| Independent fragment credits | Per message and direction, min(12, floor(32 / width)) |
+| Independent message credits | 1–32 outstanding WRs per QP, single SGE and up to 4 MiB per WR |
+| Fragment credits | 2–32 shared across the QP per direction, ≤12 per message, first burst ≤floor(32 / width) |
 | SHM mailbox | 64 frames per direction |
 
 ### Access and status
@@ -309,15 +385,15 @@ permission, misaligned remote word, overflow or out-of-range target returns
 
 ### Independent requests
 
-`Queue::post_send_inflight(&mut registry, &wrs)` returns ordered
+`Queue::post_send_sliding(&mut registry, &wrs, depth)` returns ordered
 `TimedCompletion` values. Each has a `completion` and an `elapsed` duration.
 One call snapshots all readable inputs. Use independent local result slots
 and consume their contents after return. Internal remote dependencies are
 ordered, so a later READ sees the effects of earlier successful WRs on that
 QP. Local validation errors are included in the result vector with zero
-wire time and never occupy a transmitted slot. More than 32 entries rejects
-the whole call, and an empty list sends no messages. A WR longer than 64 KiB
-gets `LocalLengthErr`. Use `submit` or the aggregate API for larger WRs.
+wire time and never occupy a transmitted slot. An empty list sends no
+messages. Depth must be 1–32. The compatibility wrapper `post_send_inflight`
+accepts up to 32 WRs and uses depth 32. A single WR may carry up to 4 MiB.
 The extension supports data verbs only. Receive posting, polling and control
 operations remain ordinary messages.
 
@@ -358,7 +434,8 @@ session. A per-connection epoch filters stale datagrams. It is an identifier
 with no authentication properties.
 
 All multibyte fields use unsigned network byte order. TCP adds a two-byte frame
-length and retains partial frames across read timeouts. Datagrams are at most
+length. A 16 KiB receive buffer preserves following frames and incomplete
+prefixes and bodies across reads or deadlines. Datagrams are at most
 1,240 bytes including the header. CRC32 covers bytes 0..36 and the payload.
 
 | Bytes | Field |
@@ -366,8 +443,8 @@ length and retains partial frames across read timeouts. Datagrams are at most
 | 0..4 | ASCII SRD2 |
 | 4 | 0 for requester, 1 for responder, including ACKs |
 | 5 | 0 for data, 1 for ACK |
-| 6 | Independent window width 1–32, zero for ordinary framing |
-| 7 | Zero-based message ordinal below width, zero for ordinary framing |
+| 6 | Low 7 bits carry width 1–32. Bit 7 is MORE. Ordinary messages use zero |
+| 7 | Slot index below width, equal to sequence modulo width. Zero for ordinary messages |
 | 8..16 | Epoch |
 | 16..20 | Queue pair number |
 | 20..28 | Start PSN |
@@ -379,25 +456,28 @@ length and retains partial frames across read timeouts. Datagrams are at most
 
 Independent messages use the same QP, epoch and data opcodes as ordinary
 requests. Both fields at 6 and 7 are copied into ACKs. Each direction
-reserves 64 × width PSNs beginning at its own next free PSN. Message `i`
-starts at `base + 64 × i`. At most 55 fragments are needed for 65,536
-bytes and the normal header. Unused PSNs are retired with the slot. The
-identical slot widths let both sides place out-of-order requests, responses
-and ACKs even if earlier messages return shorter errors. A mismatched width,
-ordinal or start cannot replace an active window. The fixed message bound
-limits body storage in either direction to 32 × (65,536 + 21) bytes per QP,
-plus bookkeeping and application-owned copies. Each window has an absolute
-15-second deadline covering even a missing initial fragment.
+initially reserves 4096 × width PSNs. Logical message `i` starts at
+`base + 4096 × i`. A 4 MiB data operation with a 21-byte header needs at
+most 3496 fragments. Advancing the ordered prefix past a MORE message
+reserves one additional stride in each direction. A successor must use
+the same slot with a start exactly one full window ahead. Unused PSNs
+retire permanently. A mismatched width, index, MORE flag or old PSN cannot
+replace the live slot. Use matching 0.3 peers for independent messages.
+A full window may hold 32 × (4 MiB + 21) bytes per direction on one QP,
+in addition to caller registrations, deferred inputs and overhead.
 
-Within the window, completed requests wait behind earlier holes and can
-be acknowledged while queued. Only the ordered prefix enters the verbs
-engine. Replies have independent timers and keep their original result
-images. Later siblings cannot clear a missing reply. Delivery is confirmed
-by that reply's ACK or implicitly when the requester advances to its next
-window or ordinary request after draining all its replies. On the client,
-reordered responses are acknowledged and buffered until all earlier
-results can be published. Retired packets receive another ACK without
-a second execution or second completion.
+Only contiguous completed requests enter the verbs engine. Out-of-order
+complete requests are acknowledged while awaiting earlier operations.
+Responses use individual timers and retain immutable data until acknowledged.
+A matching replacement confirms delivery of its own slot's previous reply.
+The client combines the ACK with this replacement for a one-fragment,
+in-order response when the next request fits one fragment and credit remains.
+A lost replacement triggers retry, and the old image is re-ACKed on receipt.
+Final slots, gaps and segmented responses retain explicit ACKs. A different
+slot cannot release a missing response. Timeout for a stalled ordered prefix
+is 15 seconds from the most recent forward progress. A subsequent ordinary
+message or new list can retire the prior list only after all replies have
+been processed.
 
 The receive window accepts out-of-order fragments once. A contiguous prefix
 advances the window. The sender releases the acknowledged prefix and skips
@@ -407,7 +487,7 @@ delay wakeups. The receiver executes only a completely reassembled request.
 Within an epoch, (QP, starting PSN) identifies a message. The receiver rejects
 older starts before dispatch, even after clearing a reply. The outstanding
 reply retains the original READ snapshots, CAS and FAA old values and statuses
-until acknowledged or superseded after the entire window drains. A reply implicitly
+until acknowledged or superseded by a validated successor in the same slot. A reply implicitly
 acknowledges its request. A duplicate completed request can trigger one fast
 resend of a cached fragment. Further resends use the existing timers. Duplicate
 replies are acknowledged without producing a second completion. After FIN the client
@@ -424,7 +504,7 @@ from the old session cannot unlink a replacement. Use unique names. If no
 endpoint can finish cleanup (for example, both processes die or the creator
 dies before attachment), the named object can remain until manual cleanup.
 
-## Version 0.2 data messages
+## Data messages inherited from version 0.2
 
 All numeric header fields and operands use big-endian byte order. MR payload
 and result bytes travel unchanged. An atomic old word is therefore eight

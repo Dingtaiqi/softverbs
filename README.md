@@ -1,12 +1,12 @@
 # softverbs
 
-Version 0.2.0 implements software RDMA semantics on Linux and Windows x86_64.
+Version 0.3.0 implements software RDMA semantics on Linux and Windows x86_64.
 [SRD2](SRD2.md) carries SEND, READ, WRITE, WRITE_WITH_IMM, 64-bit compare
 and swap (CAS) and fetch and add (FAA) over a shared-memory channel, UDP,
 TCP or Windows Winsock Registered I/O (RIO). It supports multiple registered
 regions, independent QPs, overlapping messages and ordered batches on
-one QP, scatter/gather,
-4 MiB operations and selective retransmission. Use cooperating peers on a
+one QP, scatter/gather, sliding credits for independent 4 MiB operations,
+RTT-gradient feedback and selective retransmission. Use cooperating peers on a
 trusted network. This software does not implement hardware RoCE.
 
 ## C99 shared library
@@ -19,7 +19,7 @@ separate-process SHM, posted receives, ordered batches, scatter/gather,
 
 Build both targets from the workspace root on the Linux builder. The usual
 offline Rust dependencies and both C compilers must already be installed.
-on the shared builder.
+Use `CARGO_BUILD_JOBS=2` for the validation build.
 
 ```sh
 cargo build --offline --locked --release -p softverbs-ffi
@@ -41,6 +41,75 @@ on Windows and run `.\softverbs-c99.exe`. The MinGW import library
 `libsoftverbs.dll.a` is used only at link time. Both tests launch their
 own child server. A successful run exits with status zero and prints
 `PASS softverbs C99 conformance`.
+
+### Transports, events and the verbs adapter
+
+`sv_abi_version()` remains 1. The V4 exports are additive. New consumers
+can use `sv_open_transport` and `sv_serve_transport` with a zero-initialized
+`sv_transport`. IPv4 fields are four octets. Ports are in host byte order.
+
+| Backend | Client configuration | Server configuration |
+| --- | --- | --- |
+| `SV_SHM` | Unique name and byte count | Same name and length |
+| `SV_UDP` or `SV_RIO` | Both local and peer addresses and ports | Reverse the local and peer fields |
+| `SV_TCP` | Peer address and port | Local address and port |
+| Any supported backend with `SV_PRIVATE` | Leave the name and endpoints empty | An embedded responder runs on a real loopback pair |
+
+Set `SV_NO_CC` at both ends for a fixed-window control. RIO requires
+Windows. The API returns `SV_UNSUPPORTED` on other systems.
+`sv_post_send_sliding` handles 1–64 single-SGE WRs, each up to 4 MiB,
+with 1–32 outstanding messages. Use `sv_get_metrics(ctx, 0, &snapshot)` for
+session totals or pass the QP handle for its own counters.
+
+For asynchronous completion notification, create a `sv_comp_channel`
+with `sv_create_comp_channel` and associate it with `sv_create_cq_ex`.
+Arm via `sv_req_notify_cq` before polling. A publication generates one event
+per armed CQ. Call `sv_get_cq_event` to obtain the CQ and cookie, re-arm
+before draining the CQ and acknowledge the delivered events with
+`sv_ack_cq_events` on their originating CQ. Pending events and outstanding
+acknowledgements keep the CQ busy. A zero timeout polls, `UINT32_MAX` waits
+until an event, close or transport failure. WR execution is synchronous.
+
+[softverbs_ibv.h](include/softverbs_ibv.h) provides a C99 source-compatible
+RC subset backed by 23 exported `ibv_*` functions. Select `softverbs_shm`,
+`softverbs_udp`, `softverbs_tcp` or, on Windows, `softverbs_rio` from
+`ibv_get_device_list`. Use `sv_ibv_open_transport` for an external responder.
+Register a live user buffer in a PD and create send/receive CQs and QPs.
+New QPs default to self-loopback. Use `IBV_QP_DEST_QPN` to address another
+QP in the same context. The [paired-PD example](softverbs-ffi/tests/ibv.c)
+covers linked WRs, SGEs, immediate data, atomics and one-shot CQ events.
+
+Keep registered memory live through deregistration and avoid concurrent
+access to active ranges. A failed post returns the first bad WR. Earlier
+accepted WRs stay committed. After loss of the peer, event retrieval can
+report EIO and the session retires pending receives. Release child objects
+before closing the context. A failed final FIN can report EIO even though
+the context has been released. There is no system libibverbs binary ABI,
+device file descriptor, SRQ, inline data or solicited-only notification.
+The adapter uses SRD2 mirror copies of registered ranges.
+
+Build the two additional independent consumers with the same offline
+library and the following C99 checks.
+
+```sh
+win=target/x86_64-pc-windows-gnu/release
+for test in v4 ibv
+do
+    gcc -std=c99 -pedantic -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
+        -fsanitize=address,undefined -no-pie -Iinclude "softverbs-ffi/tests/$test.c" \
+        -Ltarget/release -lsoftverbs -pthread -Wl,-rpath,'$ORIGIN' -o "target/release/softverbs-$test"
+    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "target/release/softverbs-$test"
+    x86_64-w64-mingw32-gcc -std=c99 -Wall -Wextra -Werror -O2 -Iinclude \
+        "softverbs-ffi/tests/$test.c" -L"$win" -lsoftverbs -o "$win/softverbs-$test.exe"
+done
+```
+
+Run `softverbs-v4` and `softverbs-ibv` separately for their private
+sessions. For an external pair, start `softverbs-v4 --serve tcp 48103`
+and then run `softverbs-ibv --connect tcp 48103` in a second terminal.
+Other matching endpoint arguments are `shm NAME`, `udp 48103 48104`
+and `rio 48103 48104`. The responder handles one session per invocation.
+The same explicit pairs work with the `softverbs-v4 --connect` client.
 
 ### Using the C interface
 
@@ -102,7 +171,7 @@ int main(void) {
   for shared CQs, failed sessions and shutdown. Close all contexts and join
   all caller threads before unloading the library.
 
-## Version 0.2.0 checks
+## Version 0.3.0 checks
 
 Build the release binary below and run these from its directory. Use
 `soft-rdma-bench.exe` on Windows. Each pipeline run launches a child responder.
@@ -113,6 +182,11 @@ soft-rdma-bench inflight shm 1000000 1
 soft-rdma-bench inflight shm 1000000 8
 soft-rdma-bench inflight udp 1000000 16
 soft-rdma-bench inflight udp 1000000 32
+soft-rdma-bench inflight tcp 256 32 4194304 --metrics-json
+soft-rdma-bench inflight shm 1000000 32 4194304 --small-bytes 64 --large-every 1024 --metrics-json
+soft-rdma-bench inflight udp 256 32 4194304 --small-bytes 64 --no-cc
+soft-rdma-bench --metrics-json
+soft-rdma-bench cc-sim 1000000
 soft-rdma-bench pipeline shm 1000000 1
 soft-rdma-bench pipeline shm 1000000 8
 soft-rdma-bench pipeline udp 1000000 16
@@ -128,13 +202,26 @@ Repeat the four depths with each backend. On Windows include
 `soft-rdma-bench pipeline rio 1000000 32` and `soft-rdma-bench chaos rio`.
 Linux has no RIO backend. Selecting an unsupported backend returns an error.
 
-* `inflight BACKEND COUNT QD [BYTES]` sends up to QD independent messages
-  on one QP before reading the first reply. Each WR has its own PSN range,
-  response, retransmission state and latency sample. Compare the requester
-  `peak_inflight` with the responder `peak_unacked_replies` and verify
-  `inflight_requests=COUNT` and `batches=0` in the session statistics.
-  Use matching peers with this extension. The Rust entry point is
-  `v2::Queue::post_send_inflight`. The C ABI keeps its aggregate batch API.
+* `inflight BACKEND COUNT QD [BYTES]` slides 1, 8, 16 or 32 outstanding
+  messages over longer lists of independent WRs. Ordered replies return
+  individual message slots immediately. Fragment credits are released by
+  ACKs and SACKs. Each WR has its own PSN range, reassembly and latency.
+  Use `Queue::post_send_sliding` in Rust or `sv_post_send_sliding` from C.
+  The older `post_send_inflight` wrapper still accepts up to 32 WRs.
+  The benchmark supports 8–4,194,304 nominal bytes. With `--small-bytes N`,
+  data/READ pairs alternate between full and small sizes. Add
+  `--large-every K` for one full pair every K pairs, starting with pair zero.
+  See [the timing model](SRD2.md#single-qp-pipeline) for list sizes,
+  `credit_refills`, `peak_inflight` and `peak_unacked_replies`.
+* `--metrics-json` emits one JSON document on stdout for inflight, pipeline,
+  soak, chaos or the congestion simulation. With no workload it runs 4,096
+  mixed SHM operations at depth 8. Real workloads include session, peer,
+  per-QP and workload data. Use `--no-cc` to switch off RTT feedback at both
+  endpoints. Counters include SRD2 overhead. Goodput uses application bytes.
+* `cc-sim COUNT` reports deterministic loss, reordering, jitter, burst and
+  mixed cases with feedback disabled and enabled. It uses the production
+  controller in a discrete-event model. Run `chaos` for on-path fault
+  injection with real transports. See [congestion measurements](SRD2.md#rtt-feedback-and-measurements).
 * `pipeline BACKEND COUNT QD [BYTES]` sends one ordered request containing
   up to QD real work requests on one QP. It checks payloads, receive IDs,
   immediate data, atomic old values, final words and resource release. The
@@ -153,7 +240,7 @@ Linux has no RIO backend. Selecting an unsupported backend returns an error.
 * Use `MemoryRegion::request` to initialize WRs. Struct literals from 0.1
   need the new `compare_add` and `swap` fields. Set both to zero for
   non-atomic operations. `Access::ALL` now also includes `REMOTE_ATOMIC`.
-  Use matching 0.2 peers for these extensions.
+  Use matching 0.3 peers for these extensions.
 
 ## Multi-QP and failure regressions
 
@@ -166,13 +253,13 @@ soft-rdma-bench regress udp
 ```
 
 Replace UDP with the desired backend for regressions. RIO requires Windows.
-Each command emits CSV on stdout and resource and fault evidence on stderr.
+By default these commands emit CSV on stdout and diagnostic evidence on stderr.
 Check for exit status zero before accepting a run. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for the legacy interfaces and transport map.
 
 ## Build and test
 
-The tested toolchain is Rust 1.100.1. The Windows cross target requires
+The tested toolchain is Rust 1.100.1. Set `CARGO_BUILD_JOBS=2`. The Windows cross target requires
 `x86_64-pc-windows-gnu` and `x86_64-w64-mingw32-gcc`. The lockfile pins five
 registry packages. Offline builds require their local cache or a vendor tree.
 

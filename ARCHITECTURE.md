@@ -30,10 +30,11 @@ The status of a resource-management call is returned directly.
 
 Each context contains an SRD2 client with a local Registry. Its peer runs
 the standard SRD2 server and Verbs registry. The embedded and separate-process
-configurations both send real packets over Channel. Only the requester
-configures resources and posts work. The server supplies an access ceiling.
-The C interface currently exposes SHM. Network backends remain available
-through the Rust transport API.
+configurations use a real Channel, paired UDP/RIO sockets or a framed TCP
+stream. The requester provisions resources within the responder's access
+ceiling. The 128-byte `sv_transport` stores the selected backend, a fixed
+name or IPv4 endpoints, and private-peer and congestion flags. Ports are in
+host order. The connection timeout is available for external TCP only.
 
 - A context serializes submissions, MR copies and lifecycle operations. The
   global table is locked only to look up, insert or retire a context. A CQ
@@ -64,6 +65,30 @@ through the Rust transport API.
   throughout each call. Null, arithmetic overflow and misalignment checks
   cannot validate arbitrary addresses. Abort-mode failures, process faults
   and concurrent unloading of the library are outside this contract.
+
+### Completion events and RC source compatibility
+
+Each completion channel contains a condition variable, a FIFO of originating
+CQ IDs and a subscription record per attached CQ. The submission lock precedes
+the CQ lock and then the channel lock. An arm reserves capacity for its event
+before a WR can complete. The total of armed and queued events is bounded at
+4096. Publishing a batch consumes an arm once, even if multiple WCs became
+ready. Getting an event changes it from pending to borrowed. Acknowledgement
+retires exactly that count. Polling WCs is independent. Event waits release
+the context lock, recheck the channel identity on return and observe the
+worker's closed flag on idle wakeups. Teardown broadcasts an error.
+
+[The verbs adapter](include/softverbs_ibv.h) exposes stable C projections
+owned by a per-context Rust state. The directory maps live pointers to
+owners. Each PD and MR has its own identity. An SGE is resolved using the PD,
+key, access flags and checked address range before the corresponding offset
+is used. Caller memory is borrowed through deregistration. The adapter stages
+input and output via a local registration and a peer mirror. Additional
+SRD2 transfers synchronize the mirror and application memory before
+completion becomes visible. RC QPs use their own destination number by
+default, or another QP number in the same context. On a transport failure
+the owner retires event subscriptions, stops CQs and releases posted receives.
+A first cleanup after an idle disconnect can release the QP and MR.
 
 ## Reliable sessions
 
@@ -98,28 +123,47 @@ continue to run. Ordinary operations retain one outstanding reply per QP.
 
 ### Independent messages on one QP
 
-`Queue::post_send_inflight` gives one worker job up to 32 individually
-encoded requests. The worker starts all of them before reading the first
-response. A window uses one data QP, one receive queue and one session.
-Each message owns its fragment, retransmit and reply cache state. The QP
-reserves 64 PSNs per message in each direction. No results depend on the
-length of another message or on which of its siblings succeeded. The frame
-header distinguishes this bounded window from an ordinary request.
+`Queue::post_send_sliding` validates an ordered WR list and snapshots
+readable inputs. Single-SGE snapshots retain their registration through
+copy-on-write storage. The worker materializes only the active transmissions,
+up to 32 message slots per QP. A 4 MiB WR uses the same logical credit as
+an 8-byte atomic. Each direction reserves 4096 PSNs per logical message.
+Sequence `s` occupies slot `s % width`. The MORE flag on a message reserves
+a successor in the same slot. Its checked start PSN must advance by exactly
+`4096 × width`.
 
-Incoming fragments are routed by QP, direction, width, ordinal and PSN.
-Completed requests wait for a contiguous prefix. A later request within
-the same window cannot acknowledge its predecessors' replies. Individual
-ACKs release those replies. Starting a subsequent window or ordinary
-operation on that QP also confirms delivery of the complete prior window.
-A per-QP deadline covers the whole window, including any missing first
-fragment. The server can dispatch unrelated QPs while a gap is open.
+The receiver retains an ordered prefix and independent reassembly, reply
+and retry state per slot. A later sibling cannot retire an earlier missing
+reply. The requester refills the slot as soon as it retires that ordered
+result, before handing the result to the caller. For an in-order, one-fragment
+reply immediately followed by a one-fragment replacement, that replacement
+also acknowledges the reply. A congested requester with no free credit
+sends an explicit ACK. Gaps, final slots and segmented responses keep their
+separate ACKs. Timers still cover lost replacements. A delayed reply is
+acknowledged again without a second completion. Only when all active packets
+are fully sent single fragments can the worker skip a scan until the earliest
+retry deadline. A blocked credit or segmented send invalidates this hint.
 
-The worker publishes ordered replies to a bounded channel. The submitting
-thread scatters each result and records its latency independently. This
-is a fixed window with a drain between calls. A transport error invalidates
-the session. A prefix may have reached local memory and additional work may
-have executed remotely. There is no rollback or automatic replay across
-sessions.
+ACKs and selective bitmaps release transmission credits at the fragment
+level. The sender bounds the resulting budget across all messages of the QP.
+Widening a message list cannot multiply its congestion window. An unresolved
+head has a 15-second deadline, renewed by ordered progress. Unrelated QPs can
+continue. A bounded channel returns results for scatter in submission order.
+A very slow consumer can eventually apply back-pressure to this worker.
+A session failure may leave a visible local prefix and additional remote
+effects. The application must reconcile before resubmission.
+
+### Feedback and observability
+
+`Gradient` keeps one smoothed RTT, an aging minimum and a congestion
+window per sending data QP. Timed samples exclude retransmitted fragments.
+The worker owns the state. Active-session and per-QP observers read atomic
+counters and independently sort a rolling ring of up to 4096 RTTs. Snapshots
+are observational and may span concurrent updates. The session's window
+and estimated rate refer to the last updated data QP. The application's
+delivered bytes and durations are measured separately in the benchmark.
+See [SRD2](SRD2.md#rtt-feedback-and-measurements) for thresholds, simulation
+assumptions and counter definitions.
 
 ### Aggregate messages and completion queues
 
