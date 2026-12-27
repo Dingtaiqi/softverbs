@@ -9,10 +9,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-type Answer = SyncSender<Vec<u8>>;
+// Each independent reply travels to the submitter as soon as all earlier
+// replies have arrived. The timestamp is captured at its own first send.
+type Answer = SyncSender<(Instant, Vec<u8>)>;
+enum Requests {
+    One(Vec<u8>),
+    Independent(Vec<Vec<u8>>),
+}
+const INDEPENDENT: u8 = u8::MAX; // local pending marker, never sent on the wire
 struct Job {
     qp: u32,
-    bytes: Vec<u8>,
+    requests: Requests,
     answer: Answer,
 }
 
@@ -65,20 +72,25 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
             if pending.contains_key(&j.qp) {
                 return Err(ErrorKind::InvalidData.into());
             }
-            let opcode = j.bytes[0];
-            if opcode == BATCH {
-                stats.batches += 1;
-                stats.peak_batch = stats.peak_batch.max(j.bytes[1] as usize);
-            } else if matches!(opcode, 1 | 3..=5 | 14 | 15) {
-                stats.peak_batch = stats.peak_batch.max(1);
-            }
-            let remove = if opcode == CLOSE {
-                word(&j.bytes, 1)
-            } else {
-                0
-            };
             let lane = lanes.get_mut(&j.qp).ok_or(ErrorKind::InvalidData)?;
-            lane.start(epoch, j.qp, false, j.bytes, &mut io, &mut stats)?;
+            let (opcode, remove) = match j.requests {
+                Requests::One(bytes) => {
+                    let opcode = bytes[0];
+                    if opcode == BATCH {
+                        stats.batches += 1;
+                        stats.peak_batch = stats.peak_batch.max(bytes[1] as usize);
+                    } else if matches!(opcode, 1 | 3..=5 | 14 | 15) {
+                        stats.peak_batch = stats.peak_batch.max(1);
+                    }
+                    let remove = if opcode == CLOSE { word(&bytes, 1) } else { 0 };
+                    lane.start(epoch, j.qp, false, bytes, &mut io, &mut stats)?;
+                    (opcode, remove)
+                }
+                Requests::Independent(records) => {
+                    lane.issue(epoch, j.qp, records, &mut io, &mut stats)?;
+                    (INDEPENDENT, 0)
+                }
+            };
             pending.insert(
                 j.qp,
                 Pending {
@@ -107,6 +119,27 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
         let Some(lane) = lanes.get_mut(&f.qp) else {
             continue;
         };
+        if f.width != 0 {
+            lane.accept_inflight(f, body, &mut io, &mut stats)?;
+            last = Instant::now();
+            while let Some((_, sent, bytes)) = lane.next_ready() {
+                let j = pending
+                    .get(&f.qp)
+                    .filter(|j| j.opcode == INDEPENDENT)
+                    .ok_or(ErrorKind::InvalidData)?;
+                if bytes[0] == 0 {
+                    stats.operations += 1;
+                }
+                if let Some(answer) = &j.answer {
+                    // The channel is sized for the entire bounded window.
+                    let _ = answer.send((sent, bytes));
+                }
+            }
+            if lane.retire_received() {
+                pending.remove(&f.qp);
+            }
+            continue;
+        }
         let message = lane.accept(f, body, &mut io, &mut stats)?;
         last = Instant::now();
         let Some(bytes) = message else {
@@ -132,7 +165,7 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
             }
         }
         if let Some(answer) = j.answer {
-            let _ = answer.send(bytes);
+            let _ = answer.send((j.sent, bytes));
         }
         if j.opcode == FIN {
             // Stay available for duplicate FIN replies if the final ACK was
@@ -213,24 +246,43 @@ impl Client {
     }
     fn call(&self, qp: u32, bytes: Vec<u8>) -> Result<Vec<u8>> {
         let _guard = (qp == 0).then(|| self.0.control.lock().unwrap());
+        let rx = self.enqueue(qp, Requests::One(bytes), 1)?;
+        let (_, result) = self.next(&rx)?;
+        response(&result)?;
+        Ok(result)
+    }
+    fn enqueue(
+        &self,
+        qp: u32,
+        requests: Requests,
+        capacity: usize,
+    ) -> io::Result<Receiver<(Instant, Vec<u8>)>> {
         if self.is_closed() {
-            return Err(Error::from(ErrorKind::BrokenPipe).into());
+            return Err(ErrorKind::BrokenPipe.into());
         }
-        let (answer, rx) = mpsc::sync_channel(1);
+        let (answer, rx) = mpsc::sync_channel(capacity);
         self.0
             .tx
             .as_ref()
             .unwrap()
-            .send(Job { qp, bytes, answer })
+            .send(Job {
+                qp,
+                requests,
+                answer,
+            })
             .map_err(|_| Error::from(ErrorKind::BrokenPipe))?;
-        let result = rx.recv_timeout(OP_TIMEOUT + IDLE).map_err(|e| {
+        Ok(rx)
+    }
+    fn next(&self, rx: &Receiver<(Instant, Vec<u8>)>) -> io::Result<(Instant, Vec<u8>)> {
+        rx.recv_timeout(OP_TIMEOUT + IDLE).map_err(|e| {
+            // A partial window may have committed. Refuse further submissions
+            // even if this thread wakes before the failing worker has exited.
+            self.0.dead.store(true, Ordering::Release);
             Error::from(match e {
                 RecvTimeoutError::Timeout => ErrorKind::TimedOut,
                 RecvTimeoutError::Disconnected => ErrorKind::BrokenPipe,
             })
-        })?;
-        response(&result)?;
-        Ok(result)
+        })
     }
     pub fn register(&self, len: u32, access: Access) -> Result<RemoteRegion> {
         let mut p = vec![REGISTER];
@@ -275,6 +327,14 @@ impl Client {
             .join()
             .map_err(|_| Error::other("SRD2 worker panicked"))?
     }
+}
+
+/// Latency covers this message's first transmission through in-order result
+/// scatter on the submitting thread. Local rejections have zero wire time.
+#[derive(Debug, Clone, Copy)]
+pub struct TimedCompletion {
+    pub completion: WorkCompletion,
+    pub elapsed: Duration,
 }
 
 /// A queue is deliberately not Clone. Mutating operations serialize a single
@@ -369,6 +429,66 @@ impl Queue {
                 bytes: word(r, 8),
                 immediate: (r[12] == 1).then(|| word(r, 13)),
             });
+        }
+        Ok(out)
+    }
+
+    /// Send up to 32 independent messages on one QP. Each request uses its
+    /// own ordered response, retry state and timing. Inputs are gathered
+    /// before sending. Every transmitted WR is limited to 64 KiB and one SGE.
+    /// On a transport error an ordered prefix may have already executed or
+    /// been scattered. Discard that session and reconcile with the peer.
+    pub fn post_send_inflight(
+        &mut self,
+        memory: &mut Registry,
+        wrs: &[WorkRequest],
+    ) -> io::Result<Vec<TimedCompletion>> {
+        if wrs.len() > MAX_INFLIGHT {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.closed || self.client.is_closed() {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        let mut out = Vec::with_capacity(wrs.len());
+        let mut records = Vec::with_capacity(wrs.len());
+        let mut slots = Vec::with_capacity(wrs.len());
+        for (i, &wr) in wrs.iter().enumerate() {
+            let sg = Sge {
+                lkey: wr.lkey,
+                offset: wr.local_offset,
+                len: wr.len,
+            };
+            let result = if wr.len as usize > MAX_INFLIGHT_BYTES {
+                Err(Status::LocalLengthErr)
+            } else {
+                encode(memory, wr, &[sg])
+            };
+            let status = match result {
+                Ok(p) => {
+                    records.push(p);
+                    slots.push((i, sg));
+                    Status::Success
+                }
+                Err(s) => s,
+            };
+            out.push(TimedCompletion {
+                completion: completion(wr, status),
+                elapsed: Duration::ZERO,
+            });
+        }
+        if !records.is_empty() {
+            let rx = self
+                .client
+                .enqueue(self.id, Requests::Independent(records), slots.len())?;
+            for (i, sg) in slots {
+                let (sent, reply) = self.client.next(&rx)?;
+                let wr = wrs[i];
+                let result = response(&reply).and_then(|data| scatter(memory, wr, &[sg], data));
+                out[i] = TimedCompletion {
+                    completion: completion(wr, status(result)?),
+                    elapsed: sent.elapsed(),
+                };
+            }
         }
         Ok(out)
     }

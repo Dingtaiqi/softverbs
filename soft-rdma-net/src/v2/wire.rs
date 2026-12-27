@@ -4,6 +4,11 @@
 use super::*;
 use std::collections::VecDeque;
 
+// Independent request/reply pairs reserve a disjoint PSN range in each
+// direction. This leaves room for 55 fragments plus bounded padding and
+// prevents a short error reply from changing later messages' start PSNs.
+const STRIDE: u64 = 64;
+const _: () = assert!((MAX_INFLIGHT_BYTES + 21).div_ceil(CHUNK) <= STRIDE as usize);
 const HEADER: usize = 40;
 const CHUNK: usize = 1200;
 const WINDOW: usize = 12;
@@ -15,6 +20,8 @@ pub(super) const PACKET: usize = HEADER + CHUNK;
 pub(super) struct Frame {
     pub reply: bool,
     pub ack: bool,
+    pub width: u8,
+    pub index: u8,
     pub epoch: u64,
     pub qp: u32,
     pub start: u64,
@@ -36,7 +43,8 @@ impl Frame {
             || &p[..4] != b"SRD2"
             || p[4] > 1
             || p[5] > 1
-            || p[6..8] != [0, 0]
+            || p[6] as usize > MAX_INFLIGHT
+            || p[7] >= p[6].max(1)
         {
             return None;
         }
@@ -47,6 +55,8 @@ impl Frame {
         let f = Self {
             reply: p[4] != 0,
             ack: p[5] != 0,
+            width: p[6],
+            index: p[7],
             epoch: u64::from_be_bytes(p[8..16].try_into().unwrap()),
             qp: word(16),
             start: u64::from_be_bytes(p[20..28].try_into().unwrap()),
@@ -55,6 +65,16 @@ impl Frame {
             mask: u16::from_be_bytes([p[34], p[35]]),
         };
         let count = f.len.div_ceil(CHUNK);
+        if f.width != 0
+            && (matches!(f.qp, 0 | HEART)
+                || f.len > MAX_INFLIGHT_BYTES + 21
+                || f.start
+                    .checked_sub(u64::from(f.index) * STRIDE)?
+                    .checked_add(u64::from(f.width) * STRIDE)
+                    .is_none())
+        {
+            return None;
+        }
         if f.epoch == 0
             || !(1..=MAX_TRANSFER + 64).contains(&f.len)
             || f.start.checked_add(count as u64).is_none()
@@ -77,12 +97,24 @@ impl Frame {
         }
         Some((f, &p[HEADER..]))
     }
+    fn ack_all(self, io: &mut dyn Transport, stats: &mut Stats) -> io::Result<()> {
+        Self {
+            reply: !self.reply,
+            ack: true,
+            i: self.len.div_ceil(CHUNK),
+            mask: 0,
+            ..self
+        }
+        .send(io, &[], stats)
+    }
     fn send(self, io: &mut dyn Transport, data: &[u8], stats: &mut Stats) -> io::Result<()> {
         let mut bytes = [0u8; PACKET];
         let p = &mut bytes[..HEADER + data.len()];
         p[..4].copy_from_slice(b"SRD2");
         p[4] = self.reply as u8;
         p[5] = self.ack as u8;
+        p[6] = self.width;
+        p[7] = self.index;
         p[8..16].copy_from_slice(&self.epoch.to_be_bytes());
         p[16..20].copy_from_slice(&self.qp.to_be_bytes());
         p[20..28].copy_from_slice(&self.start.to_be_bytes());
@@ -114,7 +146,13 @@ struct Flight {
 impl Flight {
     fn send_window(&mut self, io: &mut dyn Transport, stats: &mut Stats) -> io::Result<()> {
         let now = Instant::now();
-        let limit = WINDOW.min(self.header.len.div_ceil(CHUNK) - self.base);
+        // Share 32 fragment credits across a concurrent message window.
+        // The original 12-fragment cap still applies independently. This
+        // keeps the first burst below the SHM/RIO receive ring capacity.
+        let credit = MAX_INFLIGHT / self.header.width.max(1) as usize;
+        let limit = WINDOW
+            .min(credit)
+            .min(self.header.len.div_ceil(CHUNK) - self.base);
         self.slots.resize_with(limit, || Slot {
             deadline: now,
             attempts: 0,
@@ -168,8 +206,38 @@ impl Flight {
     }
 }
 
+struct Message {
+    wire: Lane,
+    sent: Instant,
+    ready: Option<Vec<u8>>,
+}
+
+struct Inflight {
+    since: Instant,
+    tx_first: u64,
+    rx_first: u64,
+    ordered: usize,
+    messages: Vec<Message>,
+}
+
+impl Inflight {
+    fn done(&self) -> bool {
+        self.ordered == self.messages.len()
+    }
+    fn matches(&self, f: Frame) -> bool {
+        self.messages.len() == f.width as usize
+            && f.start
+                == (if f.ack { self.tx_first } else { self.rx_first }) + u64::from(f.index) * STRIDE
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Lane {
+    width: u8,
+    index: u8,
+    // Only a QP's root lane owns a window. Its message slots reuse the
+    // fragment engine and never allocate a second window or another QP.
+    inflight: Option<Box<Inflight>>,
     tx_psn: u64,
     rx_psn: u64,
     // Last completed (QP, request start PSN). The matching reply remains
@@ -183,6 +251,152 @@ pub(super) struct Lane {
 }
 
 impl Lane {
+    fn reserve(&mut self, width: u8) -> io::Result<&mut Inflight> {
+        if !(1..=MAX_INFLIGHT as u8).contains(&width)
+            || self.width != 0
+            || !self.rx.is_empty()
+            || self.inflight.as_ref().is_some_and(|w| !w.done())
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let tx_first = self.tx_psn;
+        let rx_first = self.rx_psn;
+        let space = u64::from(width) * STRIDE;
+        let tx_end = tx_first.checked_add(space).ok_or(ErrorKind::InvalidData)?;
+        let rx_end = rx_first.checked_add(space).ok_or(ErrorKind::InvalidData)?;
+        let since = Instant::now();
+        let messages = (0..width)
+            .map(|index| {
+                let offset = u64::from(index) * STRIDE;
+                Message {
+                    wire: Lane {
+                        width,
+                        index,
+                        tx_psn: tx_first + offset,
+                        rx_psn: rx_first + offset,
+                        ..Lane::default()
+                    },
+                    sent: since,
+                    ready: None,
+                }
+            })
+            .collect();
+        self.tx_psn = tx_end;
+        self.rx_psn = rx_end;
+        self.replay_start = None;
+        self.tx = None;
+        Ok(self.inflight.insert(Box::new(Inflight {
+            since,
+            tx_first,
+            rx_first,
+            ordered: 0,
+            messages,
+        })))
+    }
+    /// Issue one first transmission per message before the receive loop runs.
+    pub fn issue(
+        &mut self,
+        epoch: u64,
+        qp: u32,
+        records: Vec<Vec<u8>>,
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
+        let width = u8::try_from(records.len()).map_err(|_| ErrorKind::InvalidInput)?;
+        let w = self.reserve(width)?;
+        for (i, (m, bytes)) in w.messages.iter_mut().zip(records).enumerate() {
+            m.sent = Instant::now();
+            m.wire.start(epoch, qp, false, bytes, io, stats)?;
+            stats.inflight_requests += 1;
+            stats.peak_inflight = stats.peak_inflight.max(i + 1);
+        }
+        stats.inflight_windows += 1;
+        Ok(())
+    }
+
+    /// Route by the original QP and checked message PSN. Reassembly,
+    /// SACK state, deadlines and the cached response are per slot.
+    pub fn accept_inflight(
+        &mut self,
+        f: Frame,
+        payload: &[u8],
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
+        debug_assert_ne!(f.width, 0);
+        if !f.reply && !f.ack && f.start - u64::from(f.index) * STRIDE == self.rx_psn {
+            if !self.rx.is_empty()
+                || self.inflight.as_ref().is_some_and(|w| !w.done())
+                || f.i >= WINDOW
+            {
+                return Ok(());
+            }
+            self.reserve(f.width)?;
+            stats.inflight_windows += 1;
+        }
+        let old_end = self.inflight.as_ref().map_or(self.rx_psn, |w| w.rx_first);
+        if !f.ack && f.start + f.len.div_ceil(CHUNK) as u64 <= old_end {
+            stats.duplicates += 1;
+            f.ack_all(io, stats)?;
+            return Ok(());
+        }
+        let Some(w) = self.inflight.as_mut().filter(|w| w.matches(f)) else {
+            return Ok(());
+        };
+        let m = &mut w.messages[f.index as usize];
+        if let Some(bytes) = m.wire.accept(f, payload, io, stats)? {
+            if f.index as usize != w.ordered {
+                stats.reordered_messages += 1;
+                // A completed request blocked behind a gap has no reply
+                // yet. Stop its retry timer while repairing the missing WR.
+                if !f.reply {
+                    f.ack_all(io, stats)?;
+                }
+            }
+            m.ready = Some(bytes);
+        }
+        Ok(())
+    }
+
+    /// Only retire a contiguous prefix. This is the sole route to execution
+    /// on the responder and to ordered result scatter on the requester.
+    pub fn next_ready(&mut self) -> Option<(usize, Instant, Vec<u8>)> {
+        let w = self.inflight.as_mut()?;
+        let i = w.ordered;
+        let m = w.messages.get_mut(i)?;
+        let data = m.ready.take()?;
+        w.ordered += 1;
+        Some((i, m.sent, data))
+    }
+    pub fn reply(
+        &mut self,
+        qp: u32,
+        epoch: u64,
+        i: usize,
+        payload: Vec<u8>,
+        io: &mut dyn Transport,
+        stats: &mut Stats,
+    ) -> io::Result<()> {
+        let w = self.inflight.as_mut().ok_or(ErrorKind::InvalidData)?;
+        w.messages[i]
+            .wire
+            .start(epoch, qp, true, payload, io, stats)?;
+        let unacked = w.messages.iter().filter(|m| m.wire.busy()).count();
+        stats.peak_unacked_replies = stats.peak_unacked_replies.max(unacked);
+        stats.inflight_requests += 1;
+        Ok(())
+    }
+    /// The client needs just the high-water mark once every reply arrived.
+    /// Late replies still get re-ACKed after this storage is freed.
+    pub fn retire_received(&mut self) -> bool {
+        if self.inflight.as_ref().is_some_and(|w| w.done()) {
+            self.inflight = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.tx.is_some()
     }
@@ -204,6 +418,8 @@ impl Lane {
             ack: false,
             epoch,
             qp,
+            width: self.width,
+            index: self.index,
             start: self.tx_psn,
             len,
             i: 0,
@@ -229,6 +445,14 @@ impl Lane {
         stats: &mut Stats,
         wait: &mut Duration,
     ) -> io::Result<()> {
+        if let Some(w) = self.inflight.as_mut() {
+            if !w.done() && w.since.elapsed() >= OP_TIMEOUT {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            for m in &mut w.messages {
+                m.wire.tick(io, stats, wait)?;
+            }
+        }
         if self
             .partial_since
             .is_some_and(|t| t.elapsed() >= OP_TIMEOUT)
@@ -299,6 +523,12 @@ impl Lane {
             }
             return Ok(None);
         }
+        // A new ordinary request can retire a previous window only after
+        // every ordered request was dispatched. A delayed legacy packet
+        // cannot evict a response cache or bypass a missing request.
+        if self.inflight.as_ref().is_some_and(|w| !w.done()) {
+            return Ok(None);
+        }
         if f.start != self.rx_psn || (!self.rx.is_empty() && self.rx.len() != f.len) {
             return Ok(None);
         }
@@ -308,6 +538,7 @@ impl Lane {
             ack(self.base, self.mask).send(io, &[], stats)?;
             return Ok(None);
         }
+        self.inflight = None;
         self.tx = None;
         if self.rx.is_empty() {
             self.rx.resize(f.len, 0);
@@ -345,6 +576,8 @@ mod tests {
 
     fn packet() -> Frame {
         Frame {
+            width: 0,
+            index: 0,
             epoch: 7,
             qp: 2,
             reply: false,
@@ -467,6 +700,8 @@ mod boundary_tests {
     }
     fn frame() -> Frame {
         Frame {
+            width: 0,
+            index: 0,
             epoch: 1,
             qp: 1,
             reply: false,
@@ -476,6 +711,99 @@ mod boundary_tests {
             i: 0,
             mask: 0,
         }
+    }
+    #[test]
+    fn reject_bad_window_dimensions_offsets_and_control_traffic() {
+        let (mut io, mut stats) = (Capture::default(), Stats::default());
+        for f in [
+            Frame {
+                width: 33,
+                ..frame()
+            },
+            Frame {
+                width: 1,
+                index: 1,
+                ..frame()
+            },
+            Frame {
+                width: 0,
+                index: 1,
+                ..frame()
+            },
+            Frame {
+                width: 2,
+                index: 1,
+                start: 63,
+                ..frame()
+            },
+            Frame {
+                width: 2,
+                start: u64::MAX - 64,
+                ..frame()
+            },
+            Frame {
+                width: 1,
+                qp: 0,
+                ..frame()
+            },
+            Frame {
+                width: 1,
+                qp: HEART,
+                ..frame()
+            },
+        ] {
+            f.send(&mut io, &[1], &mut stats).unwrap();
+            assert!(Frame::decode(io.0.last().unwrap()).is_none());
+        }
+    }
+    #[test]
+    fn an_incomplete_window_rejects_newer_traffic_until_repaired_or_expired() {
+        let (mut io, mut stats, mut lane) = (Capture::default(), Stats::default(), Lane::default());
+        let tail = Frame {
+            width: 2,
+            index: 1,
+            start: STRIDE,
+            ..frame()
+        };
+        lane.accept_inflight(tail, &[4], &mut io, &mut stats)
+            .unwrap();
+        assert!(lane.next_ready().is_none());
+        let next = Frame {
+            start: 2 * STRIDE,
+            ..frame()
+        };
+        assert!(
+            lane.accept(next, &[5], &mut io, &mut stats)
+                .unwrap()
+                .is_none()
+        );
+        for f in [
+            Frame { width: 2, ..next },
+            Frame {
+                width: 1,
+                ..frame()
+            },
+            Frame {
+                width: 2,
+                index: 1,
+                start: STRIDE + 1,
+                ..frame()
+            },
+        ] {
+            lane.accept_inflight(f, &[5], &mut io, &mut stats).unwrap();
+            assert!(lane.next_ready().is_none());
+        }
+        assert_eq!(stats.inflight_windows, 1);
+        let w = lane.inflight.as_mut().unwrap();
+        assert_eq!(w.messages[1].ready.as_deref(), Some([4u8].as_slice()));
+        w.since = Instant::now() - OP_TIMEOUT;
+        let mut wait = BEAT;
+        assert_eq!(
+            lane.tick(&mut io, &mut stats, &mut wait)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut
+        );
     }
     #[test]
     fn outside_sent_ack_does_not_advance() {

@@ -288,6 +288,34 @@ pub fn serve(mut io: impl Transport, access: Access) -> io::Result<Stats> {
         let Some(lane) = server.lanes.get_mut(&f.qp) else {
             continue;
         };
+        if f.width != 0 {
+            lane.accept_inflight(f, body, &mut io, &mut server.stats)?;
+            last = Instant::now();
+            while let Some((index, _, p)) = server.lanes.get_mut(&f.qp).unwrap().next_ready() {
+                if closing {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                // Independent slots carry exactly one data operation. A small
+                // READ request cannot ask the responder for an unbounded reply.
+                let answer = data_request(&p)
+                    .and_then(|(wr, payload)| {
+                        if wr.len as usize > MAX_INFLIGHT_BYTES {
+                            return Err(Status::LocalLengthErr);
+                        }
+                        server.data(f.qp, wr, payload)
+                    })
+                    .unwrap_or_else(|s| vec![s as u8]);
+                server.lanes.get_mut(&f.qp).unwrap().reply(
+                    f.qp,
+                    epoch,
+                    index,
+                    answer,
+                    &mut io,
+                    &mut server.stats,
+                )?;
+            }
+            continue;
+        }
         let packet = lane.accept(f, body, &mut io, &mut server.stats)?;
         last = Instant::now();
         let Some(p) = packet else {

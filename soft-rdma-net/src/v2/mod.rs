@@ -7,7 +7,7 @@ mod client;
 mod protocol;
 mod transport;
 mod wire;
-pub use client::{Client, Queue};
+pub use client::{Client, Queue, TimedCompletion};
 pub use protocol::{RemoteSge, serve};
 pub use soft_rdma_core::verbs::{Registry, Sge, Transport};
 use soft_rdma_core::{
@@ -21,6 +21,11 @@ use std::{
 };
 pub use transport::Stream;
 use wire::{Frame, Lane};
+
+/// Independent, ordered SRD2 messages on one QP. Larger transfers remain
+/// available through submit and post_send_batch.
+pub const MAX_INFLIGHT: usize = 32;
+pub const MAX_INFLIGHT_BYTES: usize = 65536;
 
 const HEART: u32 = u32::MAX;
 const BEAT: Duration = Duration::from_millis(250);
@@ -42,6 +47,15 @@ pub struct Stats {
     /// Maximum data WRs in one uncompleted request on one QP.
     pub peak_batch: usize,
     pub batches: u64,
+    /// Independent WR messages transmitted (client) or dispatched (server).
+    pub inflight_requests: u64,
+    pub inflight_windows: u64,
+    /// Per-QP high-water mark after successful first sends and before reads.
+    pub peak_inflight: usize,
+    /// Server-side high-water mark of independently unacknowledged replies.
+    pub peak_unacked_replies: usize,
+    /// Complete messages held behind an earlier hole in this direction.
+    pub reordered_messages: u64,
     /// Immediate resends of cached replies in response to duplicate requests.
     pub replays: u64,
     pub operations: u64,
