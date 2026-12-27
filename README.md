@@ -19,7 +19,6 @@ separate-process SHM, posted receives, ordered batches, scatter/gather,
 
 Build both targets from the workspace root on the Linux builder. The usual
 offline Rust dependencies and both C compilers must already be installed.
-Use the same `../serial` prefix described under [Build and test](#build-and-test)
 on the shared builder.
 
 ```sh
@@ -190,7 +189,7 @@ cargo test --offline --locked --workspace --release --target x86_64-pc-windows-g
 ```
 
 On the shared CT builder, prefix every Cargo compile/test/Clippy command above
-with `../serial` to take the global build lock. A local vendor config can be
+A local vendor config can be
 supplied with `cargo --config target/vendor-config.toml ...`. That directory
 is intentionally outside Git and will be removed by cargo clean.
 
