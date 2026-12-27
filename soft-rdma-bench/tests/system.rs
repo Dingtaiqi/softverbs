@@ -266,3 +266,137 @@ fn sliding_submissions_check_every_credit_and_preserve_short_tails() {
         assert!(lines.next().is_none());
     }
 }
+
+fn numeric_field(text: &str, key: &str) -> u64 {
+    text.split_once(&format!("\"{key}\":"))
+        .unwrap()
+        .1
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn metrics_cover_session_peer_and_every_queue() {
+    let report = run(&["--metrics-json"]);
+    assert_eq!(report.lines().count(), 1);
+    assert!(report.starts_with(r#"{"backend":"shm","mode":"inflight","congestion_control":true,"#));
+    assert_eq!(numeric_field(&report, "iterations"), 4096);
+    assert_eq!(numeric_field(&report, "credit_refills"), 4096 - 16 * 8);
+    let session = report.split_once(r#""session":{"#).unwrap().1;
+    let peer = report.split_once(r#""peer":{"#).unwrap().1;
+    let queue = report
+        .split_once(r#""qps":[{"id":1,"metrics":{"#)
+        .unwrap()
+        .1;
+    for record in [session, peer, queue] {
+        assert!(numeric_field(record, "tx_bytes") > 0);
+        assert!(numeric_field(record, "rx_bytes") > 0);
+        assert!(numeric_field(record, "rate_bps") > 0);
+        assert!((2..=32).contains(&numeric_field(record, "cwnd")));
+        assert!(numeric_field(record, "rtt_samples") > 0);
+        let percentiles = ["rtt_p50_us", "rtt_p95_us", "rtt_p99_us", "rtt_p999_us"]
+            .map(|field| numeric_field(record, field));
+        assert!(percentiles.is_sorted() && percentiles[0] > 0);
+    }
+    assert_eq!(
+        numeric_field(session, "tx_bytes"),
+        numeric_field(peer, "rx_bytes")
+    );
+    assert_eq!(
+        numeric_field(session, "rx_bytes"),
+        numeric_field(peer, "tx_bytes")
+    );
+    assert!(numeric_field(queue, "tx_bytes") < numeric_field(session, "tx_bytes"));
+    let soak = run(&["soak", "tcp", "64", "32", "4", "--metrics-json", "--no-cc"]);
+    assert!(soak.contains(r#""congestion_control":false"#));
+    assert_eq!(soak.matches(r#""metrics":{"#).count(), 4);
+    assert_eq!(soak.matches(r#""cwnd":32,"#).count(), 6);
+    assert_eq!(soak.matches(r#""cc_decreases":0,"#).count(), 6);
+    let chaos = run(&["--metrics-json", "chaos", "udp"]);
+    let peer = chaos.split_once(r#""peer":{"#).unwrap().1;
+    assert!(numeric_field(peer, "atomic_replays") > 0);
+    assert!(numeric_field(peer, "sack_hits") > 0);
+    assert!(numeric_field(peer, "retransmits") >= 4);
+    assert_eq!(numeric_field(&chaos, "final_word"), 379);
+}
+
+#[test]
+fn four_mib_alternating_and_sparse_transfers_check_all_bytes() {
+    // The first case spans more than 4 MiB of local source storage. It issues
+    // 4 full-size data WRs, 2 short data WRs and 2 independent atomics.
+    let (report, log) = run_with_log(&[
+        "inflight",
+        "shm",
+        "8",
+        "1",
+        "4194304",
+        "--small-bytes",
+        "64",
+        "--metrics-json",
+    ]);
+    assert_eq!(numeric_field(&report, "large_pairs"), 2);
+    assert_eq!(numeric_field(&report, "small_pairs"), 1);
+    assert_eq!(numeric_field(&report, "bytes"), 4 * 4194304 + 2 * 64 + 16);
+    assert_eq!(numeric_field(&report, "credit_refills"), 7);
+    assert!(log.contains("verified_bytes=8388688"), "{log}");
+
+    // Periods cross submission boundaries. A reset at each list would count
+    // 9 large pairs instead of 2 and alter the byte totals.
+    let report = run(&[
+        "inflight",
+        "shm",
+        "2056",
+        "32",
+        "65536",
+        "--large-every",
+        "512",
+        "--small-bytes",
+        "1",
+        "--metrics-json",
+    ]);
+    assert_eq!(numeric_field(&report, "large_every"), 512);
+    assert_eq!(numeric_field(&report, "large_pairs"), 2);
+    assert_eq!(numeric_field(&report, "small_pairs"), 769);
+    assert_eq!(
+        numeric_field(&report, "bytes"),
+        2 * (2 * 65536 + 769) + 257 * 16
+    );
+    assert_eq!(numeric_field(&report, "credit_refills"), 8 * (256 - 32));
+    assert!(report.contains(r#""large_p99_9_us":"#));
+    assert!(report.contains(r#""small_p99_9_us":"#));
+}
+
+#[test]
+fn congestion_simulation_repeats_identically_and_reports_both_arms() {
+    let args = ["cc-sim", "10000"];
+    let report = run(&args);
+    assert_eq!(report, run(&args));
+    let mut rows = report.lines();
+    assert!(
+        rows.next()
+            .unwrap()
+            .ends_with("p99_us,p99_9_us,min_cwnd,final_cwnd")
+    );
+    for kind in ["loss", "reorder", "jitter", "burst", "mixed"] {
+        for side in ["off", "on"] {
+            let fields: Vec<_> = rows.next().unwrap().split(',').collect();
+            assert_eq!(&fields[..3], &[kind, side, "10000"]);
+            assert_eq!(fields.len(), 15);
+            let v: Vec<f64> = fields[2..].iter().map(|s| s.parse().unwrap()).collect();
+            assert!(v.iter().all(|n| n.is_finite() && *n >= 0.0));
+            assert_eq!(v[1], v[3]);
+            assert!((v[2] - 100.0 * v[1] / (v[0] + v[1])).abs() < 1e-7);
+            assert!(v[7..=10].is_sorted());
+            if side == "off" {
+                assert_eq!(fields[13..], ["32", "32"]);
+            }
+        }
+    }
+    assert!(rows.next().is_none());
+    let json = run(&["cc-sim", "10000", "--metrics-json"]);
+    assert_eq!(json.matches(r#""congestion_control":true"#).count(), 5);
+    assert_eq!(json.matches(r#""congestion_control":false"#).count(), 5);
+}

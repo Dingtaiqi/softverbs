@@ -150,3 +150,23 @@ pub(crate) fn simulate(args: &[&str], json: bool) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_mismatched_or_ambiguous_flags() {
+        for bad in [
+            &["idle", "--no-cc"][..],
+            &["cc-sim", "--no-cc"],
+            &["pipeline", "--small-bytes", "1"],
+            &["inflight", "--large-every", "1024"],
+            &["inflight", "--small-bytes", "64", "--large-every", "1"],
+            &["inflight", "--small-bytes", "2", "--large-every", "0"],
+            &["inflight", "--small-bytes", "64", "--small-bytes", "64"],
+            &["chaos", "--small-bytes"],
+        ] {
+            assert!(Options::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+}
