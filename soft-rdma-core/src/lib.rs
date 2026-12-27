@@ -278,6 +278,7 @@ impl CompletionQueue {
         self.ready.notify_one();
         Ok(())
     }
+    #[inline]
     pub fn poll(&self) -> Option<WorkCompletion> {
         self.queue.lock().unwrap().pop_front()
     }
@@ -288,10 +289,12 @@ impl CompletionQueue {
     }
     /// Consume one CQE. Check the fast path before reading the clock.
     /// Rechecking the predicate under the producer lock prevents lost wakes.
+    #[inline]
     pub fn wait_cq(&self, timeout: Duration) -> Option<WorkCompletion> {
-        if let Some(wc) = self.poll() {
-            return Some(wc);
-        }
+        self.poll().or_else(|| self.wait_slow(timeout))
+    }
+    #[cold]
+    fn wait_slow(&self, timeout: Duration) -> Option<WorkCompletion> {
         if timeout.is_zero() {
             return None;
         }

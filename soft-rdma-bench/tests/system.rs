@@ -158,3 +158,16 @@ fn pipeline_has_one_queue_and_true_batches_even_with_a_short_last_burst() {
         assert!(log.contains("resources_after="));
     }
 }
+
+#[test]
+fn adaptive_wait_and_busy_poll_measure_the_same_hot_and_empty_cq() {
+    let csv = run(&["idle", "20"]);
+    let mut rows = csv.lines();
+    assert!(rows.next().unwrap().contains("idle_cpu_pct"));
+    for name in ["busy_poll", "wait_cq"] {
+        let cols: Vec<_> = rows.next().unwrap().split(',').collect();
+        assert_eq!(&cols[..3], &[name, "20000", "64"]);
+        assert!(cols[7].parse::<f64>().unwrap() >= 20.);
+        assert!(cols[9].parse::<f64>().unwrap().is_finite());
+    }
+}

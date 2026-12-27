@@ -1,4 +1,5 @@
 //! Per-operation software RDMA microbenchmarks. See README for timing boundaries.
+mod idle;
 mod stress;
 mod verify;
 use soft_rdma_core::{Access, Opcode, Status};
@@ -274,7 +275,8 @@ struct Stats {
     mpps: f64,
 }
 
-const HELP:&str="soft-rdma-bench pipeline <shm|udp|rio|tcp> <count> <qd> [bytes]
+const HELP:&str="soft-rdma-bench idle [milliseconds]
+soft-rdma-bench pipeline <shm|udp|rio|tcp> <count> <qd> [bytes]
 soft-rdma-bench soak <shm|udp|rio|tcp> <count> [bytes] [qps]
 soft-rdma-bench regress <shm|udp|rio|tcp>
 soft-rdma-bench verify [shm|udp|rio]
@@ -296,6 +298,8 @@ fn main() -> io::Result<()> {
         ["--help"] | ["-h"] | [] => println!("{HELP}"),
         ["v2-peer", backend, port, addr, mode] => stress::worker(backend, port, addr, mode)?,
         ["pipeline", backend, count, qd, rest @ ..] => stress::pipeline(backend, count, qd, rest)?,
+        ["idle"] => idle::measure(1000)?,
+        ["idle", ms] => idle::measure(ms.parse().map_err(|_| io::ErrorKind::InvalidInput)?)?,
         ["soak", backend, count, rest @ ..] => stress::soak(backend, count, rest)?,
         ["regress", backend] => stress::regress(backend)?,
         ["verify"] => {
