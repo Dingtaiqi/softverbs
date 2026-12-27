@@ -4,6 +4,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod cq;
 mod events;
+mod ibv;
 mod metrics;
 mod session;
 #[cfg(test)]
@@ -307,7 +308,7 @@ unsafe extern "C" fn sv_create_comp_channel(ctx: Id, out: *mut Id) -> i32 {
     // SAFETY: one writable handle slot.
     api(|| unsafe {
         output(out, || {
-            session::with(ctx, |_, resources| resources.create_channel())
+            session::with(ctx, |s, resources| resources.create_channel(s))
         })
     })
 }

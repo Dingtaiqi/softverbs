@@ -146,7 +146,8 @@ int32_t sv_destroy_cq(sv_context ctx, sv_cq cq);
  * indefinitely. Acknowledge only delivered events, on their originating CQ.
  * Pending and unacknowledged events prevent CQ destruction. A channel must
  * have no attached CQs before destruction. Channel destruction or sv_close
- * wakes waiters. Shutdown via sv_close discards all events. At most 4096
+ * wakes waiters. An idle wait also observes SRD2 heartbeat failure and
+ * returns SV_IO. Shutdown via sv_close discards all events. At most 4096
  * armed plus queued events per channel, or sv_req_notify_cq returns QUEUE_FULL. */
 int32_t sv_create_comp_channel(sv_context ctx, sv_comp_channel *out);
 int32_t sv_destroy_comp_channel(sv_context ctx, sv_comp_channel channel);

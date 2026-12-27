@@ -25,13 +25,13 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
-    pub fn create_channel(&self) -> Result<Id> {
+    pub fn create_channel(&self, session: &Session) -> Result<Id> {
         let mut channels = self.channels.lock().unwrap();
         if channels.len() >= 2 * MAX_QPS {
             return Err(Status::QueueFull as i32);
         }
         let id = next_id()?;
-        channels.insert(id, Arc::default());
+        channels.insert(id, Arc::new(Channel::new(&session.client)));
         Ok(id)
     }
 

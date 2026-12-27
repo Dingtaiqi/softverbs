@@ -76,6 +76,21 @@ fn lost_peer_invalidates_handles_and_releases_mapping() {
     let _reused = Channel::create(&name).unwrap();
 }
 
+#[test]
+fn idle_event_wait_observes_transport_death_without_a_submission() {
+    let name = format!("ffi_event_drop_{}", std::process::id());
+    let fail = Arc::new(AtomicBool::new(false));
+    let peer = FailingPeer(Channel::create(&name).unwrap(), fail.clone());
+    let server = thread::spawn(move || v2::serve(peer, Access::ALL));
+    let ctx = session::open(Some(&name)).unwrap();
+    let channel = session::with(ctx, |s, r| r.create_channel(s)).unwrap();
+    let consumer = session::channel(ctx, channel).unwrap();
+    fail.store(true, Ordering::Release);
+    assert_eq!(consumer.get(8000), Err(IO));
+    assert!(server.join().unwrap().is_err());
+    assert_eq!(sv_close(ctx), IO);
+}
+
 fn setup() -> (Id, Id, Id, Wr) {
     let ctx = session::open(None).unwrap();
     session::with(ctx, |s, c| {
@@ -315,7 +330,7 @@ fn completion_events_are_owned_one_shot_and_independent_of_wc_poll() {
 fn close_channel_and_retire_session_wake_all_event_consumers() {
     for reason in [HANDLE, PANIC, 0] {
         let ctx = session::open(None).unwrap();
-        let channel = session::with(ctx, |_, resources| resources.create_channel()).unwrap();
+        let channel = session::with(ctx, |s, resources| resources.create_channel(s)).unwrap();
         let observer = session::channel(ctx, channel).unwrap();
         thread::scope(|scope| {
             let threads = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| observer.get(2500)));

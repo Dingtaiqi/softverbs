@@ -3,6 +3,7 @@
 //! and consumes an event, never a work completion.
 use crate::{ARG, HANDLE, Id, Result, TIMEOUT};
 use soft_rdma_core::Status;
+use soft_rdma_net::v2::Client;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Condvar, Mutex},
@@ -33,6 +34,7 @@ struct State {
 pub(crate) struct Channel {
     state: Mutex<State>,
     ready: Condvar,
+    client: Option<Client>,
 }
 
 pub(crate) struct Binding {
@@ -41,6 +43,12 @@ pub(crate) struct Binding {
 }
 
 impl Channel {
+    pub fn new(client: &Client) -> Self {
+        Self {
+            client: Some(client.clone()),
+            ..Self::default()
+        }
+    }
     pub fn subscribe(self: Arc<Self>, cq: Id, cookie: u64) -> Result<Binding> {
         let mut state = self.state.lock().unwrap();
         if let Some(err) = state.error {
@@ -72,15 +80,23 @@ impl Channel {
                 sub.borrowed += 1;
                 return Ok((id, sub.cookie));
             }
-            state = if timeout_ms == u32::MAX {
-                self.ready.wait(state).unwrap()
+            // No new submission is needed to observe a dead transport. The
+            // SRD2 worker sets a flag after its heartbeat fails. Sleep on the
+            // condition variable and check at most once per heartbeat period.
+            if self.client.as_ref().is_some_and(Client::is_closed) {
+                return Err(crate::IO);
+            }
+            let tick = Duration::from_millis(250);
+            let remaining = if timeout_ms == u32::MAX {
+                tick
             } else {
-                let remain = timeout
+                timeout
                     .checked_sub(start.elapsed())
-                    .filter(|r| !r.is_zero())
-                    .ok_or(TIMEOUT)?;
-                self.ready.wait_timeout(state, remain).unwrap().0
+                    .filter(|x| !x.is_zero())
+                    .ok_or(TIMEOUT)?
+                    .min(tick)
             };
+            state = self.ready.wait_timeout(state, remaining).unwrap().0;
         }
     }
 
