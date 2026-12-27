@@ -275,7 +275,8 @@ struct Stats {
     mpps: f64,
 }
 
-const HELP:&str="soft-rdma-bench idle [milliseconds]
+const HELP:&str="soft-rdma-bench chaos <shm|udp|rio|tcp>
+soft-rdma-bench idle [milliseconds]
 soft-rdma-bench pipeline <shm|udp|rio|tcp> <count> <qd> [bytes]
 soft-rdma-bench soak <shm|udp|rio|tcp> <count> [bytes] [qps]
 soft-rdma-bench regress <shm|udp|rio|tcp>
@@ -298,6 +299,7 @@ fn main() -> io::Result<()> {
         ["--help"] | ["-h"] | [] => println!("{HELP}"),
         ["v2-peer", backend, port, addr, mode] => stress::worker(backend, port, addr, mode)?,
         ["pipeline", backend, count, qd, rest @ ..] => stress::pipeline(backend, count, qd, rest)?,
+        ["chaos", backend] => stress::chaos(backend)?,
         ["idle"] => idle::measure(1000)?,
         ["idle", ms] => idle::measure(ms.parse().map_err(|_| io::ErrorKind::InvalidInput)?)?,
         ["soak", backend, count, rest @ ..] => stress::soak(backend, count, rest)?,

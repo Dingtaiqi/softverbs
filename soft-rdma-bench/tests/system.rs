@@ -171,3 +171,22 @@ fn adaptive_wait_and_busy_poll_measure_the_same_hot_and_empty_cq() {
         assert!(cols[9].parse::<f64>().unwrap().is_finite());
     }
 }
+
+#[test]
+fn atomic_wire_loss_reorder_and_duplicate_cache_identical_results() {
+    for backend in [
+        "udp",
+        "shm",
+        "tcp",
+        #[cfg(windows)]
+        "rio",
+    ] {
+        let (out, log) = run_with_log(&["chaos", backend]);
+        assert!(out.contains("request_loss=4 response_loss=4 ack_loss=4 reordered=4 duplicated=8"));
+        assert!(out.contains(
+            "atomic_old_values=65 cas_miss=1 immediate_cqe=1 final_word=379 operations=69"
+        ));
+        assert_eq!(log.matches("identical_retries=true").count(), 2);
+        assert!(log.contains("remaining: (0, 0, 0, 0, 0)"));
+    }
+}

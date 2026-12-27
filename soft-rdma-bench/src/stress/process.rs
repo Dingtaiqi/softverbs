@@ -185,7 +185,14 @@ pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::R
     control.write_all(b"OK")?;
     drop(control);
     let (endpoint, stats) = link(io, mode == "inject");
-    let result = v2::serve(endpoint, Access::ALL)?;
+    let result = if mode == "atomic" {
+        let (io, faults) = chaos::wrap(endpoint, true);
+        let result = v2::serve(io, Access::ALL)?;
+        faults.validate(true, &result)?;
+        result
+    } else {
+        v2::serve(endpoint, Access::ALL)?
+    };
     if let Some(f) = stats {
         f.lock().unwrap().validate()?;
     }
@@ -208,6 +215,7 @@ pub(super) struct Peer {
     child: Child,
     cut: Option<Cut>,
     faults: Option<Shared>,
+    pub atomic: Option<chaos::Faults>,
 }
 
 impl Drop for Peer {
@@ -221,6 +229,12 @@ impl Drop for Peer {
 
 impl Peer {
     pub fn connect(backend: &str, inject: bool, cut: Option<Cut>) -> io::Result<(Self, Client)> {
+        Self::spawn(backend, if inject { "inject" } else { "normal" }, cut)
+    }
+    pub fn chaos(backend: &str) -> io::Result<(Self, Client)> {
+        Self::spawn(backend, "atomic", None)
+    }
+    fn spawn(backend: &str, mode: &str, cut: Option<Cut>) -> io::Result<(Self, Client)> {
         let listener = TcpListener::bind(local(0))?;
         let name = super::super::unique();
         let mapping = if backend == "shm" {
@@ -244,7 +258,7 @@ impl Peer {
                 backend,
                 &listener.local_addr()?.port().to_string(),
                 &address,
-                if inject { "inject" } else { "normal" },
+                mode,
             ])
             .stdout(Stdio::piped())
             .stdin(Stdio::null())
@@ -253,6 +267,7 @@ impl Peer {
             child,
             cut,
             faults: None,
+            atomic: None,
         };
         let start = Instant::now();
         listener.set_nonblocking(true)?;
@@ -278,21 +293,27 @@ impl Peer {
             s.connect(local(u16::from_be_bytes(word)))?;
             stream.read_exact(&mut word)?;
             check(&word == b"OK", "peer startup")?;
-            return peer.start(Box::new(s), inject);
+            return peer.start(Box::new(s), mode);
         }
         stream.read_exact(&mut word)?;
         check(&word == b"OK", "peer startup")?;
         if let Some(m) = mapping {
-            peer.start(Box::new(m), inject)
+            peer.start(Box::new(m), mode)
         } else {
-            peer.start(Box::new(v2::Stream::new(stream)?), inject)
+            peer.start(Box::new(v2::Stream::new(stream)?), mode)
         }
     }
-    fn start(mut self, io: Box<dyn Transport>, inject: bool) -> io::Result<(Self, Client)> {
-        let (mut endpoint, stats) = link(io, inject);
+    fn start(mut self, io: Box<dyn Transport>, mode: &str) -> io::Result<(Self, Client)> {
+        let (mut endpoint, stats) = link(io, mode == "inject");
         endpoint.cut = self.cut.take();
         self.faults = stats;
-        let client = Client::connect(endpoint)?;
+        let client = if mode == "atomic" {
+            let (io, faults) = chaos::wrap(endpoint, false);
+            self.atomic = Some(faults);
+            Client::connect(io)?
+        } else {
+            Client::connect(endpoint)?
+        };
         Ok((self, client))
     }
     pub fn verify(mut self, stats: &v2::Stats, verbose: bool) -> io::Result<()> {
