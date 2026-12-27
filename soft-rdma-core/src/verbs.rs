@@ -1,7 +1,7 @@
 //! Session-owned memory. A posted receive pins its SGEs until completion.
 //! No caller-supplied pointer, offset or key is used before full validation.
 use super::*;
-use std::{collections::HashMap, io, time::Duration};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 pub const MAX_MR: usize = 8 << 20;
 pub const MAX_TRANSFER: usize = 4 << 20;
@@ -45,7 +45,21 @@ impl MemoryRegion {
 
 struct Allocation {
     mr: MemoryRegion,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
+}
+
+/// A validated read-only range. Holding a snapshot pins the old contents, not
+/// the registration. A later scatter or deregistration cannot change the
+/// bytes of a request awaiting a transmit credit.
+pub struct ReadSnapshot {
+    data: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl AsRef<[u8]> for ReadSnapshot {
+    fn as_ref(&self) -> &[u8] {
+        &self.data[self.range.clone()]
+    }
 }
 
 /// All keys belong to a single PD. Removing a registration invalidates both
@@ -82,7 +96,7 @@ impl Registry {
             mr.lkey(),
             Allocation {
                 mr,
-                data: vec![0; n],
+                data: Arc::new(vec![0; n]),
             },
         );
         self.by_remote.insert(mr.remote().rkey, mr.lkey());
@@ -131,6 +145,18 @@ impl Registry {
         }
         Ok(len)
     }
+    /// Retain input for a deferred, single-SGE SEND or WRITE. Multiple
+    /// references to an unchanged MR share the same allocation.
+    pub fn snapshot(&self, sge: Sge) -> Result<ReadSnapshot, Status> {
+        let range = self.check(sge, Opcode::Send)?;
+        if range.len() > MAX_TRANSFER {
+            return Err(Status::LocalLengthErr);
+        }
+        Ok(ReadSnapshot {
+            data: self.by_local[&sge.lkey].data.clone(),
+            range,
+        })
+    }
     pub fn gather(&self, list: &[Sge]) -> Result<Vec<u8>, Status> {
         let mut data = Vec::with_capacity(self.validate(list, Opcode::Send)?);
         for &sge in list {
@@ -147,7 +173,7 @@ impl Registry {
         for s in list {
             let n = data.len().min(s.len as usize);
             let start = s.offset as usize;
-            self.by_local.get_mut(&s.lkey).unwrap().data[start..start + n]
+            Arc::make_mut(&mut self.by_local.get_mut(&s.lkey).unwrap().data)[start..start + n]
                 .copy_from_slice(&data[..n]);
             data = &data[n..];
         }
@@ -313,10 +339,11 @@ impl Verbs {
         if let Some((key, r)) = target {
             // One server owns all QPs and the registry. The exclusive borrow
             // spans read, comparison and store, including across different QPs.
-            let data = &mut self.memory.by_local.get_mut(&key).unwrap().data[r];
+            let bytes = &mut self.memory.by_local.get_mut(&key).unwrap().data;
             if wr.opcode == Opcode::RdmaRead {
-                return Ok(data.to_vec());
+                return Ok(bytes[r].to_vec());
             }
+            let data = &mut Arc::make_mut(bytes)[r];
             if wr.opcode.is_atomic() {
                 let word = data.try_into().map_err(|_| Status::RemAccessErr)?;
                 return Ok(wr.apply_atomic(word)?.to_vec());
@@ -362,6 +389,23 @@ mod tests {
         assert_eq!(memory.gather(&[s]), Err(Status::LocalAccessErr));
         assert_eq!(memory.resolve(a.remote().rkey), Err(Status::RemAccessErr));
         assert_eq!(memory.allocated(), (2, 17));
+    }
+
+    #[test]
+    fn deferred_send_keeps_a_validated_snapshot_after_scatter_and_deregister() {
+        let mut mem = Registry::default();
+        let mr = mem.register(64, Access::ALL).unwrap();
+        let src = mr.sge(17, 5);
+        mem.scatter(&[src], b"first").unwrap();
+        let a = mem.snapshot(src).unwrap();
+        let b = mem.snapshot(src).unwrap();
+        assert_eq!(a.as_ref().as_ptr(), b.as_ref().as_ptr());
+        mem.scatter(&[src], b"later").unwrap();
+        assert_eq!(a.as_ref(), b"first");
+        assert_eq!(mem.snapshot(src).unwrap().as_ref(), b"later");
+        mem.deregister(mr).unwrap();
+        assert_eq!(b.as_ref(), b"first");
+        assert!(matches!(mem.snapshot(src), Err(Status::LocalAccessErr)));
     }
 
     #[test]
