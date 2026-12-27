@@ -8,6 +8,100 @@ regions, independent QPs, ordered batching on a single QP, scatter/gather,
 4 MiB operations and selective retransmission. Use cooperating peers on a
 trusted network. This software does not implement hardware RoCE.
 
+## C99 shared library
+
+The [public header](include/softverbs.h) defines version 1 of the Linux and
+Windows x86-64 ABI. [The independent C99 test](softverbs-ffi/tests/c99.c)
+links only to the shared library and OS facilities. It checks layout,
+separate-process SHM, posted receives, ordered batches, scatter/gather,
+4 MiB transfers, atomic results, failures and concurrent teardown.
+
+Build both targets from the workspace root on the Linux builder. The usual
+offline Rust dependencies and both C compilers must already be installed.
+Use the same `../serial` prefix described under [Build and test](#build-and-test)
+on the shared builder.
+
+```sh
+cargo build --offline --locked --release -p softverbs-ffi
+gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -O2 -Iinclude \
+    softverbs-ffi/tests/c99.c -Ltarget/release -lsoftverbs -pthread \
+    -Wl,-rpath,'$ORIGIN' -o target/release/softverbs-c99
+target/release/softverbs-c99
+
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+cargo build --offline --locked --release -p softverbs-ffi --target x86_64-pc-windows-gnu
+win=target/x86_64-pc-windows-gnu/release
+x86_64-w64-mingw32-gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -O2 \
+    -Iinclude softverbs-ffi/tests/c99.c -L"$win" -lsoftverbs -o "$win/softverbs-c99.exe"
+```
+
+On Linux keep `libsoftverbs.so` beside `softverbs-c99`. Copy `softverbs.dll`
+and `softverbs-c99.exe` from the Windows target directory to the same folder
+on Windows and run `.\softverbs-c99.exe`. The MinGW import library
+`libsoftverbs.dll.a` is used only at link time. Both tests launch their
+own child server. A successful run exits with status zero and prints
+`PASS softverbs C99 conformance`.
+
+### Using the C interface
+
+`sv_open` starts a private SRD2 peer. For two local processes, start
+`sv_serve_shm` with a unique name and a permission ceiling, then call
+`sv_open_shm` from the requester with the same name. Use trusted peers.
+The server blocks until session termination or an SRD2 timeout.
+
+The following C99 example adds seven to a fresh remote word. The local
+result is the previous value, zero. The close call releases the entire
+context, including all child resources, on either success or failure.
+
+```c
+#include "softverbs.h"
+#include <stdio.h>
+
+int main(void) {
+    sv_context ctx;
+    sv_cq cq;
+    sv_qp qp;
+    sv_wr wr = {0};
+    sv_wc wc;
+    uint64_t old;
+    int32_t rc = sv_open(&ctx);
+    if (rc != SV_OK) {
+        fprintf(stderr, "%s\n", sv_strerror(rc));
+        return 1;
+    }
+    wr.opcode = SV_FAA;
+    wr.compare_add = 7;
+    wr.len = 8;
+    if ((rc = sv_create_cq(ctx, 8, &cq)) == SV_OK &&
+        (rc = sv_create_qp(ctx, cq, cq, &qp)) == SV_OK &&
+        (rc = sv_reg_mr(ctx, 8, SV_LOCAL_WRITE, &wr.local_mr)) == SV_OK &&
+        (rc = sv_reg_remote_mr(ctx, 8, SV_REMOTE_ATOMIC, &wr.remote_mr)) == SV_OK &&
+        (rc = sv_post_send(ctx, qp, &wr)) == SV_OK &&
+        (rc = sv_wait_cq(ctx, cq, 1000, &wc)) == SV_OK &&
+        (rc = wc.status) == SV_OK &&
+        (rc = sv_mr_read(ctx, wr.local_mr, 0, &old, 8)) == SV_OK) {
+        printf("prior word = %llu\n", (unsigned long long)old);
+    }
+    if (rc != SV_OK) fprintf(stderr, "%s\n", sv_strerror(rc));
+    return sv_close(ctx) != SV_OK || rc != SV_OK;
+}
+```
+
+- Allocate separate zeroed MRs with `sv_reg_mr` and `sv_reg_remote_mr`.
+  Copy local bytes with `sv_mr_write` or `sv_mr_read`. Each call accepts
+  up to 4 MiB. No caller buffer remains registered after a call.
+- Each side supports 256 MRs of up to 8 MiB each, with a 128 MiB budget.
+  A context supports 16 QPs and 32 CQs of depth 1..4096. Each QP can hold
+  64 posted receives. A data batch accepts 1..64 WRs subject to the
+  [SRD2 message limits](SRD2.md). Use independent output slots in a batch.
+- Check both the immediate return code and each completion status. Posting
+  is synchronous. `sv_wait_cq` bounds waiting for a completion, independent
+  of the transport timeout on a posting call. A zero timeout consumes a
+  ready entry or returns `SV_TIMEOUT`. Scheduler delays can extend a wait.
+- See [ownership and concurrency](ARCHITECTURE.md#c99-interface-and-ownership)
+  for shared CQs, failed sessions and shutdown. Close all contexts and join
+  all caller threads before unloading the library.
+
 ## Version 0.2.0 checks
 
 Build the release binary below and run these from its directory. Use
