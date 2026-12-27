@@ -1,4 +1,4 @@
-//! One real request per burst, one QP and a distinct local result slot per WR.
+//! Same workload for a coalesced batch and independent, ordered requests on one QP.
 use super::*;
 use Opcode::*;
 use soft_rdma_core::WorkCompletion;
@@ -28,10 +28,12 @@ fn index(op: Opcode) -> usize {
 }
 
 struct Samples {
-    // All WRs in a burst become visible together at the reply barrier.
+    // Aggregation repeats one reply-barrier time. Independent messages use
+    // their individual send-to-scatter durations from the worker.
     nanos: [Vec<u64>; 7],
     bytes: [usize; 7],
     batches: [usize; 7],
+    errors: [usize; 7],
 }
 impl Samples {
     fn new() -> Self {
@@ -39,6 +41,7 @@ impl Samples {
             nanos: std::array::from_fn(|_| Vec::new()),
             bytes: [0; 7],
             batches: [0; 7],
+            errors: [0; 7],
         }
     }
     fn record(&mut self, op: Opcode, count: usize, bytes: usize, time: Duration) {
@@ -48,10 +51,34 @@ impl Samples {
             self.batches[i] += 1;
         }
     }
-    fn report(&mut self, backend: &str, qd: usize, elapsed: Duration, peak: usize) {
+    fn record_inflight(&mut self, op: Opcode, n: usize, results: &[v2::TimedCompletion]) {
+        for i in [0, index(op)] {
+            self.nanos[i].extend(results.iter().map(|r| r.elapsed.as_nanos() as u64));
+            self.bytes[i] += n * results.len();
+            self.batches[i] += 1;
+        }
+    }
+    fn check_statuses(&mut self, op: Opcode, wcs: impl Iterator<Item = Status>) -> io::Result<()> {
+        let errors = wcs.filter(|&s| s != Status::Success).count();
+        self.errors[0] += errors;
+        self.errors[index(op)] += errors;
+        if errors != 0 {
+            return Err(io::Error::other(format!(
+                "opcode={op:?} window_errors={errors} errors={}",
+                self.errors[0]
+            )));
+        }
+        Ok(())
+    }
+    fn report(&mut self, mode: &str, backend: &str, qd: usize, elapsed: Duration, peak: usize) {
         let seconds = elapsed.as_secs_f64();
+        let groups = if mode == "inflight" {
+            "windows"
+        } else {
+            "batches"
+        };
         println!(
-            "backend,mode,qps,qd,peak_inflight,opcode,iterations,batches,bytes,seconds,p50_us,p95_us,p99_us,p99_9_us,max_us,ops_s,MB_s,errors"
+            "backend,mode,qps,qd,peak_inflight,opcode,iterations,{groups},bytes,seconds,p50_us,p95_us,p99_us,p99_9_us,max_us,ops_s,MB_s,errors"
         );
         for (i, label) in LABELS.iter().enumerate() {
             let samples = &mut self.nanos[i];
@@ -59,7 +86,7 @@ impl Samples {
             let n = samples.len();
             let rank = |k: usize| samples[(k * n).div_ceil(1000) - 1] as f64 / 1000.;
             println!(
-                "{backend},pipeline,1,{qd},{peak},{label},{n},{},{},{seconds:.6},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{:.3},0",
+                "{backend},{mode},1,{qd},{peak},{label},{n},{},{},{seconds:.6},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{:.3},{}",
                 self.batches[i],
                 self.bytes[i],
                 rank(500),
@@ -68,7 +95,8 @@ impl Samples {
                 rank(999),
                 rank(1000),
                 n as f64 / seconds,
-                self.bytes[i] as f64 / seconds / 1e6
+                self.bytes[i] as f64 / seconds / 1e6,
+                self.errors[i]
             );
         }
     }
@@ -97,7 +125,14 @@ fn verify_completion(
     Ok(())
 }
 
-fn run(backend: &str, count: usize, qd: usize, bytes: usize, report: bool) -> io::Result<()> {
+fn run(
+    mode: &str,
+    backend: &str,
+    count: usize,
+    qd: usize,
+    bytes: usize,
+    report: bool,
+) -> io::Result<()> {
     let (peer, client) = Peer::connect(backend, false, None)?;
     let mut q = client.open()?;
     let mut reg = Registry::default();
@@ -191,12 +226,23 @@ fn run(backend: &str, count: usize, qd: usize, bytes: usize, report: bool) -> io
             if !receives.is_empty() {
                 q.post_recv_batch(&receives)?;
             }
-            let sent = Instant::now();
-            let completions = q.post_send_batch(&mut reg, &wrs)?;
-            samples.record(op, width, n, sent.elapsed());
-            check(completions.len() == width, "missing send completion")?;
-            for (wc, wr) in completions.iter().zip(&wrs) {
-                verify_completion(wc, wr.id, op, n as u32, None)?;
+            if mode == "inflight" {
+                let results = q.post_send_inflight(&mut reg, &wrs)?;
+                samples.record_inflight(op, n, &results);
+                check(results.len() == width, "missing independent completion")?;
+                samples.check_statuses(op, results.iter().map(|r| r.completion.status))?;
+                for (r, wr) in results.iter().zip(&wrs) {
+                    verify_completion(&r.completion, wr.id, op, n as u32, None)?;
+                }
+            } else {
+                let sent = Instant::now();
+                let completions = q.post_send_batch(&mut reg, &wrs)?;
+                samples.record(op, width, n, sent.elapsed());
+                check(completions.len() == width, "missing send completion")?;
+                samples.check_statuses(op, completions.iter().map(|wc| wc.status))?;
+                for (wc, wr) in completions.iter().zip(&wrs) {
+                    verify_completion(wc, wr.id, op, n as u32, None)?;
+                }
             }
             counts[index(op)] += width;
             if op.returns_data() {
@@ -259,33 +305,54 @@ fn run(backend: &str, count: usize, qd: usize, bytes: usize, report: bool) -> io
     check(reg.allocated() == (0, 0), "live local MR")?;
     drop(q);
     let stats = client.finish()?;
+    let peak = if mode == "inflight" {
+        check(
+            stats.batches == 0
+                && stats.inflight_windows == samples.batches[0] as u64
+                && stats.inflight_requests == count as u64,
+            "wrong independent request count",
+        )?;
+        stats.peak_inflight
+    } else {
+        check(
+            stats.inflight_requests == 0 && stats.batches == samples.batches[0] as u64,
+            "wrong batch count",
+        )?;
+        stats.peak_batch
+    };
     check(
         stats.operations == count as u64 + 1
             && stats.receives == count as u64 / 4
             && stats.peak_pending == 1
-            && stats.peak_batch == qd
-            && stats.batches == samples.batches[0] as u64,
+            && peak == qd,
         "client depth or completion totals",
     )?;
     peer.verify(&stats, report)?;
     resources::released()?;
     if report {
         eprintln!(
-            "parent_pid={} client={stats:?} qps=1 peak_inflight={} measured={count} verification_reads=1 verified_bytes={checked} readbacks={} send={} imm={} faa={} cas={} cas_miss={cas_miss} final_words={qd} errors=0",
+            "parent_pid={} client={stats:?} qps=1 peak_inflight={} measured={count} verification_reads=1 verified_bytes={checked} readbacks={} send={} imm={} faa={} cas={} cas_miss={cas_miss} final_words={qd} errors={}",
             std::process::id(),
-            stats.peak_batch,
+            peak,
             counts[2],
             counts[3],
             counts[4],
             counts[5],
-            counts[6]
+            counts[6],
+            samples.errors[0]
         );
-        samples.report(backend, qd, elapsed, stats.peak_batch);
+        samples.report(mode, backend, qd, elapsed, peak);
     }
     Ok(())
 }
 
-pub(crate) fn pipeline(backend: &str, count: &str, depth: &str, rest: &[&str]) -> io::Result<()> {
+pub(crate) fn pipeline(
+    mode: &str,
+    backend: &str,
+    count: &str,
+    depth: &str,
+    rest: &[&str],
+) -> io::Result<()> {
     let count: usize = parse(count)?;
     let qd: usize = parse(depth)?;
     let bytes: usize = parse(rest.first().unwrap_or(&"64"))?;
@@ -297,6 +364,6 @@ pub(crate) fn pipeline(backend: &str, count: &str, depth: &str, rest: &[&str]) -
             && (8..=65536).contains(&bytes),
         "expected QD 1/8/16/32, COUNT a multiple of 8 from 8*QD to 10000000, BYTES 8..65536",
     )?;
-    run(backend, 16 * qd, qd, bytes, false)?;
-    resources::measure(|| run(backend, count, qd, bytes, true))
+    run(mode, backend, 16 * qd, qd, bytes, false)?;
+    resources::measure(|| run(mode, backend, count, qd, bytes, true))
 }

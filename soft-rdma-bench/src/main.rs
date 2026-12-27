@@ -278,6 +278,7 @@ struct Stats {
 const HELP:&str="soft-rdma-bench chaos <shm|udp|rio|tcp>
 soft-rdma-bench idle [milliseconds]
 soft-rdma-bench session-idle <shm|udp|rio|tcp> <milliseconds>
+soft-rdma-bench inflight <shm|udp|rio|tcp> <count> <qd> [bytes]
 soft-rdma-bench pipeline <shm|udp|rio|tcp> <count> <qd> [bytes]
 soft-rdma-bench soak <shm|udp|rio|tcp> <count> [bytes] [qps]
 soft-rdma-bench regress <shm|udp|rio|tcp>
@@ -299,7 +300,13 @@ fn main() -> io::Result<()> {
     match words.as_slice() {
         ["--help"] | ["-h"] | [] => println!("{HELP}"),
         ["v2-peer", backend, port, addr, mode] => stress::worker(backend, port, addr, mode)?,
-        ["pipeline", backend, count, qd, rest @ ..] => stress::pipeline(backend, count, qd, rest)?,
+        [
+            mode @ ("pipeline" | "inflight"),
+            backend,
+            count,
+            qd,
+            rest @ ..,
+        ] => stress::pipeline(mode, backend, count, qd, rest)?,
         ["chaos", backend] => stress::chaos(backend)?,
         ["session-idle", backend, ms] => stress::session_idle(backend, ms)?,
         ["idle"] => idle::measure(1000)?,

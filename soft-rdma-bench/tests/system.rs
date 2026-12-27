@@ -200,3 +200,55 @@ fn idle_session_is_alive_before_and_after_cpu_measurement() {
     assert!(fields[4].parse::<f64>().unwrap().is_finite());
     assert!(fields[5].parse::<u64>().unwrap() >= 2);
 }
+
+#[test]
+fn independent_windows_count_messages_and_preserve_short_tails() {
+    for (backend, depth) in [
+        ("shm", "1"),
+        ("shm", "8"),
+        ("udp", "16"),
+        ("tcp", "32"),
+        #[cfg(windows)]
+        ("rio", "32"),
+    ] {
+        let (csv, log) = run_with_log(&["inflight", backend, "520", depth, "2049"]);
+        let qd: usize = depth.parse().unwrap();
+        let windows = 65usize.div_ceil(qd) * 8;
+        assert!(
+            log.contains("peak_pending: 1, peak_batch: 1, batches: 0"),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "inflight_requests: 520, inflight_windows: {windows}, peak_inflight: {qd},"
+            )),
+            "{log}"
+        );
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().contains("iterations,windows"));
+        for (opcode, n) in [
+            ("mixed", 520),
+            ("write", 65),
+            ("read", 195),
+            ("send", 65),
+            ("write_imm", 65),
+            ("faa", 65),
+            ("cas", 65),
+        ] {
+            let fields: Vec<_> = lines.next().unwrap().split(',').collect();
+            assert_eq!(
+                fields[..6],
+                [backend, "inflight", "1", depth, depth, opcode]
+            );
+            assert_eq!(fields[6].parse::<usize>().unwrap(), n);
+            assert_eq!(
+                fields[7].parse::<usize>().unwrap(),
+                (windows / 8) * (n / 65)
+            );
+            let times: Vec<f64> = fields[10..15].iter().map(|s| s.parse().unwrap()).collect();
+            assert!(times.is_sorted() && times[0] > 0.);
+            assert_eq!(fields[17], "0");
+        }
+        assert!(lines.next().is_none());
+    }
+}

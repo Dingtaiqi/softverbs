@@ -205,8 +205,13 @@ pub(crate) fn worker(backend: &str, port: &str, peer: &str, mode: &str) -> io::R
         validate_recovery(&result)?;
     }
     println!(
-        "{} {} {} {} {result:?}",
-        result.operations, result.receives, result.peak_batch, result.batches
+        "{} {} {} {} {} {} {result:?}",
+        result.operations,
+        result.receives,
+        result.peak_batch,
+        result.batches,
+        result.inflight_requests,
+        result.inflight_windows
     );
     Ok(())
 }
@@ -343,8 +348,13 @@ impl Peer {
             .read_to_string(&mut report)?;
         check(
             report.starts_with(&format!(
-                "{} {} {} {} ",
-                stats.operations, stats.receives, stats.peak_batch, stats.batches
+                "{} {} {} {} {} {} ",
+                stats.operations,
+                stats.receives,
+                stats.peak_batch,
+                stats.batches,
+                stats.inflight_requests,
+                stats.inflight_windows
             )),
             "peer completion totals differ",
         )?;
