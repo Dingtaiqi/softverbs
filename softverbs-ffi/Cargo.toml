@@ -1,0 +1,15 @@
+[package]
+name = "softverbs-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "softverbs"
+crate-type = ["cdylib"]
+
+[dependencies]
+soft-rdma-core.workspace = true
+soft-rdma-net.workspace = true
+soft-rdma-shm.workspace = true

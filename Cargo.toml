@@ -1,5 +1,5 @@
 [workspace]
-members = ["soft-rdma-core", "soft-rdma-shm", "soft-rdma-net", "soft-rdma-bench"]
+members = ["soft-rdma-core", "soft-rdma-shm", "soft-rdma-net", "soft-rdma-bench", "softverbs-ffi"]
 resolver = "3"
 
 [workspace.package]

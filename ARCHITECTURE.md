@@ -4,14 +4,66 @@ This is a user-space, two-peer research transport. The data path is written in
 Rust. Neither hardware verbs nor a kernel driver are required.
 
 ```text
-  soft-rdma-bench           verifier, latency, bandwidth, TCP reference
-        |          \
-        v           v
- soft-rdma-shm    soft-rdma-net --- UDP / Winsock RIO
-        \           /
-         v         v
-       soft-rdma-core       PD / MR / QP / CQ / WR / WC
+  soft-rdma-bench          softverbs-ffi (C99)
+           |                      |
+           +----------+-----------+
+                      |
+           +----------+-----------+
+           v                      v
+    soft-rdma-shm           soft-rdma-net --- UDP / TCP / Winsock RIO
+           |                      |
+           +----------+-----------+
+                      v
+                soft-rdma-core      PD / MR / QP / CQ / WR / WC
 ```
+
+## C99 interface and ownership
+
+[softverbs.h](include/softverbs.h) defines ABI version 1. The dynamic library
+uses the platform C calling convention and fixed-width fields with default
+packing. Integer handles are allocated from one checked, monotonically
+increasing counter for the lifetime of the library. A context owns its local
+MR table, remote key table, QPs and CQs. Looking up a stale handle cannot
+dereference a caller pointer. An unknown MR used inside a WR maps to key zero
+so the usual local or remote access checks produce the appropriate WC.
+The status of a resource-management call is returned directly.
+
+Each context contains an SRD2 client with a local Registry. Its peer runs
+the standard SRD2 server and Verbs registry. The embedded and separate-process
+configurations both send real packets over Channel. Only the requester
+configures resources and posts work. The server supplies an access ceiling.
+The C interface currently exposes SHM. Network backends remain available
+through the Rust transport API.
+
+- A context serializes submissions, MR copies and lifecycle operations. The
+  global table is locked only to look up, insert or retire a context. A CQ
+  consumer takes an independent reference and never waits with a submission
+  lock held. Consumers may share a CQ. One WC goes to one consumer.
+- A C completion includes its originating QP and an explicit immediate flag.
+  The C queue has a close predicate in addition to the FIFO and condition
+  variable. Space for the whole send batch and all possible successful
+  receives is checked before a WR can commit. The bound uses the number of
+  posted receives and the SEND and WRITE_WITH_IMM count. For a shared CQ the
+  two requirements are summed. All writers use the same submission lock.
+  A concurrent poll can only make more space available.
+- Receive posting provisions the responder through SRD2. After a successful
+  SEND or WRITE_WITH_IMM, the binding drains exactly the corresponding
+  remote CQEs in one extra RPC before publishing local completions. No
+  background polling thread or raw C buffer is required. Inputs to a batch
+  are gathered before transmission. Local results arrive in WR order.
+- A QP with posted receives or unread local completions cannot be destroyed.
+  A referenced CQ cannot be destroyed. Closing a context first removes its
+  ID, waits for any owner of the submission lock, invalidates children,
+  discards queued completions and wakes all waiters. FIN and joining the
+  worker and any embedded responder happen outside the global table lock.
+  Calls that already acquired a resource may finish during close.
+- Rust unwinding is caught at the ABI boundary. A submission panic or a
+  transport failure also retires all of that context's queues. Call
+  `sv_close` even on these errors. A disconnected peer may have committed
+  work. C callers must guarantee live, aligned, correctly sized storage
+  throughout each call. Null, arithmetic overflow and misalignment checks
+  cannot validate arbitrary addresses. Abort-mode failures, process faults
+  and concurrent unloading of the library are outside this contract.
 
 ## Reliable sessions
 

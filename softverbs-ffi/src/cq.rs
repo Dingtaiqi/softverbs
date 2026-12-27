@@ -1,0 +1,94 @@
+//! The C CQ carries the originating QP handle and can be closed while a
+//! consumer sleeps. No consumer needs the session's submission lock.
+use crate::{Id, Result, TIMEOUT, Wc};
+use soft_rdma_core::Status;
+use std::{
+    collections::VecDeque,
+    sync::{Condvar, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct State {
+    pending: VecDeque<Wc>,
+    error: Option<i32>,
+}
+
+pub(crate) struct Cq {
+    state: Mutex<State>,
+    ready: Condvar,
+    depth: usize,
+}
+
+impl Cq {
+    pub fn new(depth: usize) -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            depth,
+        }
+    }
+
+    pub fn stop(&self, code: i32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.error = Some(code);
+        state.pending.clear();
+        self.ready.notify_all();
+    }
+
+    pub fn contains(&self, qp: Id) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .iter()
+            .any(|wc| wc.qp == qp)
+    }
+
+    // Posting, CQ destruction and context teardown share one writer lock.
+    // Consumers may only increase the available space between check and push.
+    pub fn reserve(&self, n: usize) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if self.depth - state.pending.len() < n {
+            return Err(Status::QueueFull as i32);
+        }
+        state.pending.reserve(n);
+        Ok(())
+    }
+
+    pub fn publish(&self, batch: impl Iterator<Item = Wc>) {
+        let mut state = self.state.lock().unwrap();
+        state.pending.extend(batch);
+        debug_assert!(state.pending.len() <= self.depth);
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    pub fn poll(&self, capacity: usize) -> Result<Vec<Wc>> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(code) = state.error {
+            return Err(code);
+        }
+        let n = state.pending.len().min(capacity);
+        Ok(state.pending.drain(..n).collect())
+    }
+
+    pub fn wait(&self, timeout_ms: u32) -> Result<Wc> {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms.into());
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(code) = state.error {
+                return Err(code);
+            }
+            if let Some(wc) = state.pending.pop_front() {
+                return Ok(wc);
+            }
+            let remaining = timeout.checked_sub(start.elapsed()).ok_or(TIMEOUT)?;
+            if remaining.is_zero() {
+                return Err(TIMEOUT);
+            }
+            state = self.ready.wait_timeout(state, remaining).unwrap().0;
+        }
+    }
+}

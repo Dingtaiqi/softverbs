@@ -56,6 +56,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "softverbs-ffi"
+version = "0.2.0"
+dependencies = [
+ "soft-rdma-core",
+ "soft-rdma-net",
+ "soft-rdma-shm",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
