@@ -172,6 +172,9 @@ impl Flight {
 pub(super) struct Lane {
     tx_psn: u64,
     rx_psn: u64,
+    // Last completed (QP, request start PSN). The matching reply remains
+    // immutable in tx until acknowledged or superseded by a newer request.
+    replay_start: Option<u64>,
     tx: Option<Flight>,
     rx: Vec<u8>,
     base: usize,
@@ -271,6 +274,26 @@ impl Lane {
         };
         if f.start < self.rx_psn {
             stats.duplicates += 1;
+            if !f.reply
+                && f.i == 0
+                && self.replay_start == Some(f.start)
+                && f.start + chunks as u64 == self.rx_psn
+                && let Some(tx) = &self.tx
+                && tx.header.reply
+            {
+                // Fast replay one outstanding fragment, at most once per
+                // request. Further repair uses the normal bounded RTOs.
+                let start = tx.base * CHUNK;
+                let data = &tx.payload[start..(start + CHUNK).min(tx.payload.len())];
+                Frame {
+                    i: tx.base,
+                    ..tx.header
+                }
+                .send(io, data, stats)?;
+                self.replay_start = None;
+                stats.replays += 1;
+                stats.retransmits += 1;
+            }
             if f.start + chunks as u64 <= self.rx_psn {
                 ack(chunks, 0).send(io, &[], stats)?;
             }
@@ -304,6 +327,7 @@ impl Lane {
         if self.base < chunks {
             return Ok(None);
         }
+        self.replay_start = (!f.reply).then_some(f.start);
         self.rx_psn += chunks as u64;
         self.base = 0;
         self.partial_since = None;
@@ -499,6 +523,8 @@ mod boundary_tests {
             .unwrap();
         assert_eq!(lane.accept(f, &[12], &mut io, &mut stats).unwrap(), None);
         assert_eq!(stats.duplicates, 1);
+        assert_eq!(stats.replays, 1);
+        assert_eq!(io.0[0], io.0[1]);
         let (ack, _) = Frame::decode(io.0.last().unwrap()).unwrap();
         assert!(ack.ack);
         assert_eq!(ack.i, 1);

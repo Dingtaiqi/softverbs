@@ -10,6 +10,10 @@ pub(super) const CLOSE: u8 = 10;
 pub(super) const POST: u8 = 11;
 pub(super) const POLL: u8 = 12;
 pub(super) const PING: u8 = 13;
+pub(super) const BATCH: u8 = 16;
+pub(super) const POST_BATCH: u8 = 17;
+pub(super) const POLL_BATCH: u8 = 18;
+pub(super) const MAX_MESSAGE: usize = MAX_TRANSFER + 64;
 
 #[derive(Clone, Copy)]
 pub struct RemoteSge {
@@ -39,6 +43,86 @@ pub(super) fn response(p: &[u8]) -> Result<&[u8]> {
     Err(err.into())
 }
 
+/// The first byte is an opcode or status. Batches have a one-byte count
+/// followed by length-prefixed non-empty records. Never nest batches.
+pub(super) fn split_batch(p: &[u8]) -> StdResult<Vec<&[u8]>, Status> {
+    if p.len() < 2 || !(1..=DEPTH).contains(&(p[1] as usize)) {
+        return Err(Status::LocalLengthErr);
+    }
+    let mut tail = &p[2..];
+    let mut out = Vec::with_capacity(p[1] as usize);
+    for _ in 0..p[1] {
+        if tail.len() < 4 {
+            return Err(Status::LocalLengthErr);
+        }
+        let n = word(tail, 0) as usize;
+        tail = &tail[4..];
+        if n == 0 || n > tail.len() {
+            return Err(Status::LocalLengthErr);
+        }
+        out.push(&tail[..n]);
+        tail = &tail[n..];
+    }
+    if !tail.is_empty() {
+        return Err(Status::LocalLengthErr);
+    }
+    Ok(out)
+}
+
+pub(super) fn append_record(out: &mut Vec<u8>, record: &[u8]) {
+    out.extend_from_slice(&(record.len() as u32).to_be_bytes());
+    out.extend_from_slice(record);
+}
+
+fn data_request(p: &[u8]) -> StdResult<(WorkRequest, &[u8]), Status> {
+    if p.len() < 21 {
+        return Err(Status::LocalLengthErr);
+    }
+    let opcode = match p[0] {
+        1 => Opcode::Send,
+        3 => Opcode::RdmaWrite,
+        4 => Opcode::RdmaWriteWithImm,
+        5 => Opcode::RdmaRead,
+        14 => Opcode::AtomicCmpAndSwp,
+        15 => Opcode::AtomicFetchAndAdd,
+        _ => return Err(Status::BadOpcode),
+    };
+    let len = word(p, 13);
+    let (compare_add, swap, payload) = if opcode.is_atomic() {
+        if p.len() != 37 || len != 8 {
+            return Err(Status::LocalLengthErr);
+        }
+        (long(p, 21), long(p, 29), &p[37..])
+    } else {
+        (0, 0, &p[21..])
+    };
+    if len as usize > MAX_TRANSFER
+        || payload.len()
+            != if opcode.returns_data() {
+                0
+            } else {
+                len as usize
+            }
+    {
+        return Err(Status::LocalLengthErr);
+    }
+    Ok((
+        WorkRequest {
+            id: 0,
+            opcode,
+            lkey: 0,
+            local_offset: 0,
+            rkey: word(p, 1),
+            remote_offset: long(p, 5),
+            len,
+            immediate: word(p, 17),
+            compare_add,
+            swap,
+        },
+        payload,
+    ))
+}
+
 struct Server {
     verbs: Verbs,
     access: Access,
@@ -47,6 +131,42 @@ struct Server {
 }
 
 impl Server {
+    fn data(&mut self, qp: u32, wr: WorkRequest, payload: &[u8]) -> StdResult<Vec<u8>, Status> {
+        let result = self.verbs.execute(qp, wr, payload)?;
+        self.stats.operations += 1;
+        if matches!(wr.opcode, Opcode::Send | Opcode::RdmaWriteWithImm) {
+            self.stats.receives += 1;
+        }
+        let mut out = Vec::with_capacity(result.len() + 1);
+        out.push(0);
+        out.extend_from_slice(&result);
+        Ok(out)
+    }
+    fn batch(&mut self, qp: u32, p: &[u8]) -> StdResult<Vec<u8>, Status> {
+        // Preflight every record and the worst-case response before commit.
+        let records = split_batch(p)?;
+        let mut size = 2 + 5 * records.len();
+        let mut ops = Vec::with_capacity(records.len());
+        for record in records {
+            let (wr, payload) = data_request(record)?;
+            if wr.opcode.returns_data() {
+                size += wr.len as usize;
+            }
+            if size > MAX_MESSAGE {
+                return Err(Status::LocalLengthErr);
+            }
+            ops.push((wr, payload));
+        }
+        self.stats.peak_batch = self.stats.peak_batch.max(ops.len());
+        self.stats.batches += 1;
+        let mut answer = Vec::with_capacity(size);
+        answer.extend_from_slice(&[0, p[1]]);
+        for (wr, payload) in ops {
+            let record = self.data(qp, wr, payload).unwrap_or_else(|s| vec![s as u8]);
+            append_record(&mut answer, &record);
+        }
+        Ok(answer)
+    }
     fn execute(&mut self, qp: u32, p: &[u8]) -> StdResult<Vec<u8>, Status> {
         let mut answer = vec![0];
         let n = p.len();
@@ -91,31 +211,33 @@ impl Server {
                     answer.extend_from_slice(&imm.to_be_bytes());
                 }
             }
-            (_, 1 | 3..=5) if n >= 21 => {
-                let opcode = match p[0] {
-                    1 => Opcode::Send,
-                    3 => Opcode::RdmaWrite,
-                    4 => Opcode::RdmaWriteWithImm,
-                    _ => Opcode::RdmaRead,
-                };
-                let wr = WorkRequest {
-                    id: 0,
-                    opcode,
-                    lkey: 0,
-                    local_offset: 0,
-                    rkey: word(p, 1),
-                    remote_offset: long(p, 5),
-                    len: word(p, 13),
-                    immediate: word(p, 17),
-                    compare_add: 0,
-                    swap: 0,
-                };
-                let result = v.execute(qp, wr, &p[21..])?;
-                self.stats.operations += 1;
-                if matches!(opcode, Opcode::Send | Opcode::RdmaWriteWithImm) {
-                    self.stats.receives += 1;
+            (_, POST_BATCH)
+                if n >= 2
+                    && (1..=DEPTH).contains(&(p[1] as usize))
+                    && n == 2 + 24 * p[1] as usize =>
+            {
+                let mut entries = Vec::with_capacity(p[1] as usize);
+                for entry in p[2..].as_chunks::<24>().0 {
+                    let sg = v.receive_sge(word(entry, 8), long(entry, 12), word(entry, 20))?;
+                    entries.push((long(entry, 0), sg));
                 }
-                answer.extend_from_slice(&result);
+                v.post_recv_batch(qp, &entries)?;
+            }
+            (_, POLL_BATCH) if n == 2 && (1..=DEPTH).contains(&(p[1] as usize)) => {
+                let completions = v.poll_cq_batch(qp, p[1] as usize)?;
+                answer.push(completions.len() as u8);
+                for wc in completions {
+                    answer.extend_from_slice(&wc.id.to_be_bytes());
+                    answer.extend_from_slice(&wc.bytes.to_be_bytes());
+                    answer.push(u8::from(wc.immediate.is_some()));
+                    answer.extend_from_slice(&wc.immediate.unwrap_or(0).to_be_bytes());
+                }
+            }
+            (_, BATCH) => return self.batch(qp, p),
+            (_, 1 | 3..=5 | 14 | 15) => {
+                let (wr, payload) = data_request(p)?;
+                self.stats.peak_batch = self.stats.peak_batch.max(1);
+                return self.data(qp, wr, payload);
             }
             _ => return Err(Status::BadOpcode),
         }
@@ -184,5 +306,49 @@ pub fn serve(mut io: impl Transport, access: Access) -> io::Result<Stats> {
             &mut io,
             &mut server.stats,
         )?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_bad_tail_or_unbounded_reply_before_mutation() {
+        let mut server = Server {
+            verbs: Verbs::default(),
+            access: Access::ALL,
+            lanes: HashMap::new(),
+            stats: Stats::default(),
+        };
+        let q = server.verbs.open().unwrap();
+        let dst = server
+            .verbs
+            .register(MAX_TRANSFER as u32, Access::ALL)
+            .unwrap();
+        let mut add = vec![15];
+        add.extend_from_slice(&dst.rkey.to_be_bytes());
+        add.extend_from_slice(&0u64.to_be_bytes());
+        add.extend_from_slice(&8u32.to_be_bytes());
+        add.extend_from_slice(&0u32.to_be_bytes());
+        add.extend_from_slice(&1u64.to_be_bytes());
+        add.extend_from_slice(&0u64.to_be_bytes());
+        let mut p = vec![BATCH, 2];
+        append_record(&mut p, &add);
+        let mut nested = p.clone();
+        append_record(&mut nested, &p);
+        assert_eq!(server.execute(q, &nested), Err(Status::BadOpcode));
+        append_record(&mut p, &add);
+        for n in 1..p.len() {
+            assert!(server.execute(q, &p[..n]).is_err());
+        }
+        let mut read = add[..21].to_vec();
+        read[0] = 5;
+        read[13..17].copy_from_slice(&(MAX_TRANSFER as u32).to_be_bytes());
+        p[1] = 4;
+        append_record(&mut p, &read);
+        append_record(&mut p, &read);
+        assert_eq!(server.execute(q, &p), Err(Status::LocalLengthErr));
+        assert_eq!(server.stats.operations, 0);
+        assert_eq!(server.execute(q, &add).unwrap(), [0; 9]);
     }
 }

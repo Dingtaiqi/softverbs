@@ -66,6 +66,12 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
                 return Err(ErrorKind::InvalidData.into());
             }
             let opcode = j.bytes[0];
+            if opcode == BATCH {
+                stats.batches += 1;
+                stats.peak_batch = stats.peak_batch.max(j.bytes[1] as usize);
+            } else if matches!(opcode, 1 | 3..=5 | 14 | 15) {
+                stats.peak_batch = stats.peak_batch.max(1);
+            }
             let remove = if opcode == CLOSE {
                 word(&j.bytes, 1)
             } else {
@@ -115,7 +121,12 @@ fn run(mut io: impl Transport, jobs: Receiver<Job>, epoch: u64) -> io::Result<St
                 CLOSE => {
                     lanes.remove(&j.remove);
                 }
-                1 | 3..=5 => stats.operations += 1,
+                1 | 3..=5 | 14 | 15 => stats.operations += 1,
+                BATCH => {
+                    let records = split_batch(&bytes).map_err(|_| ErrorKind::InvalidData)?;
+                    stats.operations += records.iter().filter(|r| r[0] == 0).count() as u64;
+                }
+                POLL_BATCH if bytes.len() >= 2 => stats.receives += u64::from(bytes[1]),
                 POLL => stats.receives += 1,
                 _ => {}
             }
@@ -318,6 +329,106 @@ impl Queue {
             immediate: (r.len() == 17).then(|| word(&r, 13)),
         })
     }
+    /// Post one remote SGE per receive. Validation and admission are all-or-none.
+    pub fn post_recv_batch(&mut self, wrs: &[(u64, RemoteSge)]) -> Result<()> {
+        if wrs.is_empty() {
+            return Ok(());
+        }
+        if wrs.len() > DEPTH {
+            return Err(Status::QueueFull.into());
+        }
+        let mut p = Vec::with_capacity(2 + 24 * wrs.len());
+        p.extend_from_slice(&[POST_BATCH, wrs.len() as u8]);
+        for (id, s) in wrs {
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(&s.rkey.to_be_bytes());
+            p.extend_from_slice(&s.offset.to_be_bytes());
+            p.extend_from_slice(&s.len.to_be_bytes());
+        }
+        self.call(p)?;
+        Ok(())
+    }
+    /// Drain up to max remote receive completions in FIFO order.
+    pub fn poll_cq_batch(&mut self, max: usize) -> Result<Vec<WorkCompletion>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let p = self.call(vec![POLL_BATCH, max.min(DEPTH) as u8])?;
+        if p.len() < 2 || p[1] as usize > max.min(DEPTH) || p.len() != 2 + 17 * p[1] as usize {
+            return Err(Error::from(ErrorKind::InvalidData).into());
+        }
+        let mut out = Vec::with_capacity(p[1] as usize);
+        for r in p[2..].as_chunks::<17>().0 {
+            if r[12] > 1 {
+                return Err(Error::from(ErrorKind::InvalidData).into());
+            }
+            out.push(WorkCompletion {
+                id: long(r, 0),
+                opcode: Opcode::Recv,
+                status: Status::Success,
+                bytes: word(r, 8),
+                immediate: (r[12] == 1).then(|| word(r, 13)),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Snapshot all inputs, send one ordered multi-WR transaction on this QP,
+    /// then scatter successful results in issue order. Each WR uses its own
+    /// single local SGE. Do not depend on earlier local outputs within a list.
+    pub fn post_send_batch(
+        &mut self,
+        memory: &mut Registry,
+        wrs: &[WorkRequest],
+    ) -> io::Result<Vec<WorkCompletion>> {
+        if wrs.len() > DEPTH {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut out = Vec::with_capacity(wrs.len());
+        let mut slots = Vec::with_capacity(wrs.len());
+        let mut p = vec![BATCH, 0];
+        let mut reply_len = 2;
+        for (i, &wr) in wrs.iter().enumerate() {
+            let s = Sge {
+                lkey: wr.lkey,
+                offset: wr.local_offset,
+                len: wr.len,
+            };
+            let status = match encode(memory, wr, std::slice::from_ref(&s)) {
+                Err(e) => e,
+                Ok(record) => {
+                    reply_len += 5 + if wr.opcode.returns_data() {
+                        wr.len as usize
+                    } else {
+                        0
+                    };
+                    if p.len() + 4 + record.len() > MAX_MESSAGE || reply_len > MAX_MESSAGE {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    append_record(&mut p, &record);
+                    slots.push((i, s));
+                    Status::Success
+                }
+            };
+            out.push(completion(wr, status));
+        }
+        if !slots.is_empty() {
+            p[1] = slots.len() as u8;
+            let reply = self.call(p)?;
+            let records = split_batch(&reply).map_err(|_| ErrorKind::InvalidData)?;
+            if records.len() != slots.len() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            for ((i, s), record) in slots.into_iter().zip(records) {
+                let wr = wrs[i];
+                let result =
+                    response(record).and_then(|payload| scatter(memory, wr, &[s], payload));
+                out[i] = completion(wr, status(result)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The SGE list replaces the single lkey/local_offset fields. Its total
     /// must match wr.len. A transport error invalidates the entire session.
     pub fn submit(
@@ -327,47 +438,67 @@ impl Queue {
         sg: &[Sge],
     ) -> io::Result<WorkCompletion> {
         let outcome = (|| -> Result<()> {
-            if wr.opcode == Opcode::Recv {
-                return Err(Status::BadOpcode.into());
-            }
-            let len = memory.validate(sg, wr.opcode)?;
-            if len != wr.len as usize {
-                return Err(Status::LocalLengthErr.into());
-            }
-            let mut p = vec![wr.opcode as u8];
-            p.extend_from_slice(&wr.rkey.to_be_bytes());
-            p.extend_from_slice(&wr.remote_offset.to_be_bytes());
-            p.extend_from_slice(&wr.len.to_be_bytes());
-            p.extend_from_slice(&wr.immediate.to_be_bytes());
-            if wr.opcode != Opcode::RdmaRead {
-                p.extend_from_slice(&memory.gather(sg)?);
-            }
-            let r = self.call(p)?;
-            if r.len()
-                != 1 + if wr.opcode == Opcode::RdmaRead {
-                    len
-                } else {
-                    0
-                }
-            {
-                return Err(Error::from(ErrorKind::InvalidData).into());
-            }
-            if wr.opcode == Opcode::RdmaRead {
-                memory.scatter(sg, &r[1..])?;
-            }
-            Ok(())
+            let p = encode(memory, wr, sg)?;
+            let reply = self.call(p)?;
+            scatter(memory, wr, sg, &reply[1..])
         })();
-        let status = match outcome {
-            Ok(()) => Status::Success,
-            Err(Fault::Work(s)) => s,
-            Err(Fault::Transport(e)) => return Err(e),
-        };
-        Ok(WorkCompletion {
-            id: wr.id,
-            opcode: wr.opcode,
-            status,
-            bytes: if status == Status::Success { wr.len } else { 0 },
-            immediate: None,
-        })
+        Ok(completion(wr, status(outcome)?))
+    }
+}
+
+fn encode(memory: &Registry, wr: WorkRequest, sg: &[Sge]) -> std::result::Result<Vec<u8>, Status> {
+    if wr.opcode == Opcode::Recv {
+        return Err(Status::BadOpcode);
+    }
+    let len = memory.validate(sg, wr.opcode)?;
+    if len != wr.len as usize {
+        return Err(Status::LocalLengthErr);
+    }
+    let mut p = Vec::with_capacity(37 + if wr.opcode.returns_data() { 0 } else { len });
+    p.push(wr.opcode as u8);
+    p.extend_from_slice(&wr.rkey.to_be_bytes());
+    p.extend_from_slice(&wr.remote_offset.to_be_bytes());
+    p.extend_from_slice(&wr.len.to_be_bytes());
+    p.extend_from_slice(&wr.immediate.to_be_bytes());
+    if wr.opcode.is_atomic() {
+        p.extend_from_slice(&wr.compare_add.to_be_bytes());
+        p.extend_from_slice(&wr.swap.to_be_bytes());
+    } else if !wr.opcode.returns_data() {
+        p.extend_from_slice(&memory.gather(sg)?);
+    }
+    Ok(p)
+}
+
+fn scatter(memory: &mut Registry, wr: WorkRequest, sg: &[Sge], data: &[u8]) -> Result<()> {
+    if data.len()
+        != if wr.opcode.returns_data() {
+            wr.len as usize
+        } else {
+            0
+        }
+    {
+        return Err(Error::from(ErrorKind::InvalidData).into());
+    }
+    if wr.opcode.returns_data() {
+        memory.scatter(sg, data)?;
+    }
+    Ok(())
+}
+
+fn status(outcome: Result<()>) -> io::Result<Status> {
+    match outcome {
+        Ok(()) => Ok(Status::Success),
+        Err(Fault::Work(s)) => Ok(s),
+        Err(Fault::Transport(e)) => Err(e),
+    }
+}
+
+fn completion(wr: WorkRequest, status: Status) -> WorkCompletion {
+    WorkCompletion {
+        id: wr.id,
+        opcode: wr.opcode,
+        status,
+        bytes: if status == Status::Success { wr.len } else { 0 },
+        immediate: None,
     }
 }

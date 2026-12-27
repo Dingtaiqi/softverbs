@@ -12,7 +12,7 @@ pub use protocol::{RemoteSge, serve};
 pub use soft_rdma_core::verbs::{Registry, Sge, Transport};
 use soft_rdma_core::{
     Access, Opcode, RemoteRegion, Status, WorkCompletion, WorkRequest,
-    verbs::{MAX_SGE, MAX_TRANSFER, Verbs},
+    verbs::{DEPTH, MAX_SGE, MAX_TRANSFER, Verbs},
 };
 use std::{
     collections::HashMap,
@@ -37,7 +37,13 @@ pub struct Stats {
     pub max_rto_ms: u64,
     pub peak_window: usize,
     pub heartbeats: u64,
+    /// Number of QPs with a request in progress (legacy counter).
     pub peak_pending: usize,
+    /// Maximum data WRs in one uncompleted request on one QP.
+    pub peak_batch: usize,
+    pub batches: u64,
+    /// Immediate resends of cached replies in response to duplicate requests.
+    pub replays: u64,
     pub operations: u64,
     pub receives: u64,
     /// MR count, bytes, QPs, posted receives and CQEs at FIN, before Drop.
