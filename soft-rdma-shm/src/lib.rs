@@ -230,31 +230,42 @@ impl Endpoint {
     }
 
     pub fn post_receive(&mut self, wr: WorkRequest) -> Result<(), Status> {
-        if wr.opcode != Opcode::Recv {
-            return Err(Status::BadOpcode);
-        }
-        let range = self.qp.validate(self.mr, &wr)?;
-        let entry = Entry {
-            id: wr.id,
-            offset: range.start as u32,
-            len: wr.len,
-            imm: 0,
-            has_imm: 0,
-        };
-        if !self.map.layout().lanes[self.side].posted.push(entry) {
-            return Err(Status::QueueFull);
-        }
-        Ok(())
+        self.post_recv_batch(std::slice::from_ref(&wr))
+    }
+    pub fn post_recv_batch(&mut self, wrs: &[WorkRequest]) -> Result<(), Status> {
+        let ring = &self.map.layout().lanes[self.side].posted;
+        self.qp.post_recv_batch(self.mr, wrs, |list| {
+            if list.len() > ring.available() {
+                return Err(Status::QueueFull);
+            }
+            for wr in list {
+                let entry = Entry {
+                    id: wr.id,
+                    offset: wr.local_offset as u32,
+                    len: wr.len,
+                    imm: 0,
+                    has_imm: 0,
+                };
+                // Only this endpoint can publish. The peer can only free slots.
+                if !ring.push(entry) {
+                    return Err(Status::QueueFull);
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn post(&mut self, wr: WorkRequest) -> Result<(), Status> {
+        self.post_send_batch(std::slice::from_ref(&wr))
+    }
+    pub fn post_send_batch(&mut self, wrs: &[WorkRequest]) -> Result<(), Status> {
         let side = self.side;
         let peer = 1 - side;
         let map = &self.map;
         let layout = map.layout();
         let dst = &layout.lanes[peer];
         let mr = self.mr;
-        self.qp.post(mr, wr, |local| {
+        self.qp.post_send_batch(mr, wrs, |wr, local| {
             let region = dst.descriptor().ok_or(Status::ReceiverNotReady)?;
             let mut recv = None;
             let remote = if wr.opcode == Opcode::Send {
@@ -287,12 +298,24 @@ impl Endpoint {
             };
             let whole = wr.len == region.len && wr.len == mr.remote().len;
             layout.data(|p| {
-                if wr.opcode == Opcode::RdmaRead {
+                if wr.opcode.is_atomic() {
+                    // The old value is written to a distinct local MR while
+                    // holding the same cross-process lock as RDMA reads/writes.
+                    p.distinct(side);
+                    let dst = p.index(peer);
+                    let src = p.index(side);
+                    let word = (&mut p.bytes[dst][remote])
+                        .try_into()
+                        .map_err(|_| Status::RemAccessErr)?;
+                    let old = wr.apply_atomic(word)?;
+                    p.bytes[src][local].copy_from_slice(&old);
+                } else if wr.opcode == Opcode::RdmaRead {
                     p.transfer(peer, remote, local, whole)
                 } else {
                     p.transfer(side, local, remote, whole)
                 }
-            })?;
+                Ok::<(), Status>(())
+            })??;
             if let Some(mut entry) = recv {
                 dst.posted.pop();
                 entry.len = wr.len;
@@ -312,6 +335,14 @@ impl Endpoint {
     pub fn poll(&mut self) -> Option<WorkCompletion> {
         self.qp.poll()
     }
+    pub fn poll_cq_batch(&mut self, max: usize) -> Vec<WorkCompletion> {
+        self.qp.poll_cq_batch(max)
+    }
+    pub fn poll_recv_batch(&mut self, max: usize) -> Vec<WorkCompletion> {
+        std::iter::from_fn(|| self.poll_receive())
+            .take(max)
+            .collect()
+    }
     pub fn poll_receive(&mut self) -> Option<WorkCompletion> {
         let e = self.map.layout().lanes[self.side].done.pop()?;
         Some(WorkCompletion {
@@ -323,7 +354,16 @@ impl Endpoint {
         })
     }
     pub fn wait_receive(&mut self, timeout: Duration) -> io::Result<WorkCompletion> {
+        if let Some(wc) = self.poll_receive() {
+            return Ok(wc);
+        }
         let start = Instant::now();
+        for _ in 0..32 {
+            std::hint::spin_loop();
+            if let Some(wc) = self.poll_receive() {
+                return Ok(wc);
+            }
+        }
         loop {
             let expected = self.map.layout().lanes[self.side].done.tail.load(Acquire);
             if let Some(wc) = self.poll_receive() {

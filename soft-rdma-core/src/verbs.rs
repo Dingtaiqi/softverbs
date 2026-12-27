@@ -7,7 +7,7 @@ pub const MAX_MR: usize = 8 << 20;
 pub const MAX_TRANSFER: usize = 4 << 20;
 pub const MAX_SGE: usize = 32;
 pub const MAX_QPS: usize = 16;
-const DEPTH: usize = 64;
+pub const DEPTH: usize = 64;
 const BUDGET: usize = 128 << 20;
 
 /// One ordered frame at a time on streams, one message at a time on datagrams.
@@ -119,7 +119,7 @@ impl Registry {
         mr.local_range(&wr)
     }
     pub fn validate(&self, list: &[Sge], opcode: Opcode) -> Result<usize, Status> {
-        if list.is_empty() || list.len() > MAX_SGE {
+        if list.is_empty() || list.len() > MAX_SGE || (opcode.is_atomic() && list.len() != 1) {
             return Err(Status::LocalLengthErr);
         }
         let mut len = 0;
@@ -181,7 +181,10 @@ impl Verbs {
             bytes,
             self.lanes.len(),
             self.lanes.values().map(|l| l.posted.len()).sum(),
-            self.lanes.values().map(|l| l.qp.cq.queue.len()).sum(),
+            self.lanes
+                .values()
+                .map(|l| l.qp.cq.queue.lock().unwrap().len())
+                .sum(),
         )
     }
     pub fn register(&mut self, len: u32, access: Access) -> Result<RemoteRegion, Status> {
@@ -223,7 +226,7 @@ impl Verbs {
     }
     pub fn close(&mut self, qpn: u32) -> Result<(), Status> {
         let lane = self.lanes.get(&qpn).ok_or(Status::InvalidState)?;
-        if !lane.posted.is_empty() || !lane.qp.cq.queue.is_empty() {
+        if !lane.posted.is_empty() || !lane.qp.cq.queue.lock().unwrap().is_empty() {
             return Err(Status::InvalidState);
         }
         self.lanes.remove(&qpn);
@@ -237,6 +240,31 @@ impl Verbs {
         let capacity = self.memory.validate(&list, Opcode::Recv)?;
         lane.posted.push_back(Posted { id, list, capacity });
         Ok(())
+    }
+    /// Every SGE and the total queue capacity are checked before publication.
+    pub fn post_recv_batch(&mut self, qpn: u32, entries: &[(u64, Sge)]) -> Result<(), Status> {
+        let lane = self.lanes.get_mut(&qpn).ok_or(Status::InvalidState)?;
+        if entries.len() > DEPTH - lane.posted.len() {
+            return Err(Status::QueueFull);
+        }
+        for (_, sg) in entries {
+            self.memory
+                .validate(std::slice::from_ref(sg), Opcode::Recv)?;
+        }
+        lane.posted.extend(entries.iter().map(|&(id, sg)| Posted {
+            id,
+            list: vec![sg],
+            capacity: sg.len as usize,
+        }));
+        Ok(())
+    }
+    pub fn poll_cq_batch(&mut self, qpn: u32, max: usize) -> Result<Vec<WorkCompletion>, Status> {
+        Ok(self
+            .lanes
+            .get_mut(&qpn)
+            .ok_or(Status::InvalidState)?
+            .qp
+            .poll_cq_batch(max))
     }
     pub fn poll(&mut self, qpn: u32) -> Result<WorkCompletion, Status> {
         self.lanes
@@ -255,36 +283,45 @@ impl Verbs {
         payload: &[u8],
     ) -> Result<Vec<u8>, Status> {
         let lane = self.lanes.get_mut(&qpn).ok_or(Status::InvalidState)?;
-        let read = wr.opcode == Opcode::RdmaRead;
         let n = wr.len as usize;
-        if n > MAX_TRANSFER || payload.len() != if read { 0 } else { n } {
+        if n > MAX_TRANSFER || payload.len() != if wr.opcode.returns_data() { 0 } else { n } {
             return Err(Status::LocalLengthErr);
         }
-        let receive = matches!(wr.opcode, Opcode::Send | Opcode::RdmaWriteWithImm);
-        if receive && lane.qp.cq.full() {
-            return Err(Status::QueueFull);
-        }
-        let posted = if receive {
-            Some(lane.posted.front().ok_or(Status::ReceiverNotReady)?)
-        } else {
+        // Validate the target before looking at receive credits, as on SHM.
+        let target = if wr.opcode == Opcode::Send {
             None
-        };
-        if wr.opcode == Opcode::Send {
-            let p = posted.unwrap();
-            if n > p.capacity {
-                return Err(Status::LocalLengthErr);
-            }
-            self.memory.scatter(&p.list, payload)?;
         } else {
             let mr = self.memory.resolve(wr.rkey)?;
             let r = mr
                 .remote()
                 .check(wr.opcode, wr.rkey, wr.remote_offset, wr.len)?;
-            let a = self.memory.by_local.get_mut(&mr.lkey()).unwrap();
-            if read {
-                return Ok(a.data[r].to_vec());
+            Some((mr.lkey(), r))
+        };
+        let receive = matches!(wr.opcode, Opcode::Send | Opcode::RdmaWriteWithImm);
+        if receive {
+            if lane.qp.cq.full() {
+                return Err(Status::QueueFull);
             }
-            a.data[r].copy_from_slice(payload);
+            let p = lane.posted.front().ok_or(Status::ReceiverNotReady)?;
+            if wr.opcode == Opcode::Send {
+                if n > p.capacity {
+                    return Err(Status::LocalLengthErr);
+                }
+                self.memory.scatter(&p.list, payload)?;
+            }
+        }
+        if let Some((key, r)) = target {
+            // One server owns all QPs and the registry. The exclusive borrow
+            // spans read, comparison and store, including across different QPs.
+            let data = &mut self.memory.by_local.get_mut(&key).unwrap().data[r];
+            if wr.opcode == Opcode::RdmaRead {
+                return Ok(data.to_vec());
+            }
+            if wr.opcode.is_atomic() {
+                let word = data.try_into().map_err(|_| Status::RemAccessErr)?;
+                return Ok(wr.apply_atomic(word)?.to_vec());
+            }
+            data.copy_from_slice(payload);
         }
         if let Some(p) = lane.posted.pop_front_if(|_| receive) {
             lane.qp.cq.push(WorkCompletion {

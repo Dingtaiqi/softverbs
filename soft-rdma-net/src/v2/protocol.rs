@@ -107,6 +107,8 @@ impl Server {
                     remote_offset: long(p, 5),
                     len: word(p, 13),
                     immediate: word(p, 17),
+                    compare_add: 0,
+                    swap: 0,
                 };
                 let result = v.execute(qp, wr, &p[21..])?;
                 self.stats.operations += 1;

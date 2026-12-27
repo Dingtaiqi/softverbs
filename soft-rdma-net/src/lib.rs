@@ -140,7 +140,9 @@ impl<D: Datagram> Client<D> {
             Opcode::RdmaRead => Op::Read,
             Opcode::RdmaWrite => Op::Write,
             Opcode::RdmaWriteWithImm => Op::Immediate,
-            Opcode::Recv => return Err(ErrorKind::InvalidInput.into()),
+            Opcode::Recv | Opcode::AtomicCmpAndSwp | Opcode::AtomicFetchAndAdd => {
+                return Err(ErrorKind::InvalidInput.into());
+            }
         };
         Ok(self.exchange(op, key, offset, bytes, imm)?.status)
     }

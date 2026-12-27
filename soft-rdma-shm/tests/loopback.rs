@@ -121,3 +121,112 @@ fn peer_cq_pressure_preserves_data_and_posted_receive() {
     b.load(0, &mut data).unwrap();
     assert_eq!(data, [9; 16]);
 }
+
+#[test]
+fn atomic_alias_detach_compare_and_wrap_return_the_original_word() {
+    use Opcode::*;
+    let (mut a, b) = pair("atomic");
+    let mut wr = a.mr().request(1, RdmaWrite, 16);
+    wr.rkey = b.mr().remote().rkey;
+    a.store(0, &u64::MAX.to_le_bytes()).unwrap();
+    a.post(wr).unwrap();
+    assert_eq!(a.poll().unwrap().status, Status::Success);
+    assert!(a.aliased().unwrap());
+    wr.opcode = AtomicFetchAndAdd;
+    wr.len = 8;
+    wr.compare_add = 2;
+    let cas = soft_rdma_core::WorkRequest {
+        opcode: AtomicCmpAndSwp,
+        id: 2,
+        local_offset: 8,
+        compare_add: 1,
+        swap: 77,
+        ..wr
+    };
+    a.post_send_batch(&[wr, cas]).unwrap();
+    assert!(!a.aliased().unwrap());
+    let cq = a.poll_cq_batch(64);
+    assert_eq!(cq.len(), 2);
+    assert!(
+        cq.iter()
+            .all(|x| x.status == Status::Success && x.bytes == 8)
+    );
+    let mut x = [0; 8];
+    let mut read = |ep: &Endpoint, off| {
+        ep.load(off, &mut x).unwrap();
+        u64::from_le_bytes(x)
+    };
+    assert_eq!(read(&a, 0), u64::MAX);
+    assert_eq!(read(&a, 8), 1);
+    assert_eq!(read(&b, 0), 77);
+    a.post(cas).unwrap();
+    assert_eq!(a.poll().unwrap().status, Status::Success);
+    assert_eq!(read(&a, 8), 77);
+    assert_eq!(read(&b, 0), 77);
+    assert_eq!(read(&b, 8), 0);
+}
+
+#[test]
+fn failed_atomics_and_invalid_batches_have_no_effect() {
+    use soft_rdma_core::WorkRequest;
+    let (mut a, mut b) = pair("batch");
+    let mut wr = a.mr().request(9, Opcode::AtomicFetchAndAdd, 8);
+    wr.compare_add = 1;
+    wr.rkey = b.mr().remote().rkey;
+    let bad = [
+        WorkRequest {
+            remote_offset: 1,
+            ..wr
+        },
+        WorkRequest {
+            remote_offset: u64::MAX - 7,
+            ..wr
+        },
+        WorkRequest { rkey: 0, ..wr },
+        WorkRequest {
+            local_offset: 1,
+            ..wr
+        },
+        WorkRequest { len: 7, ..wr },
+        WorkRequest { lkey: 0, ..wr },
+    ];
+    a.post_send_batch(&bad).unwrap();
+    assert_eq!(
+        a.poll_cq_batch(6)
+            .iter()
+            .map(|w| w.status)
+            .collect::<Vec<_>>(),
+        [
+            Status::RemAccessErr,
+            Status::RemAccessErr,
+            Status::RemAccessErr,
+            Status::LocalLengthErr,
+            Status::LocalLengthErr,
+            Status::LocalAccessErr
+        ]
+    );
+    let rx = b.mr().request(1, Opcode::Recv, 1);
+    assert_eq!(
+        b.post_recv_batch(&[rx, WorkRequest { lkey: 0, ..rx }]),
+        Err(Status::LocalAccessErr)
+    );
+    b.post_recv_batch(&[rx; 64]).unwrap();
+    assert_eq!(a.post_send_batch(&[wr; 65]), Err(Status::QueueFull));
+    let mut data = [9; 16];
+    b.load(0, &mut data).unwrap();
+    assert_eq!(data, [0; 16]);
+    let imm = WorkRequest {
+        opcode: Opcode::RdmaWriteWithImm,
+        immediate: u32::MAX,
+        ..wr
+    };
+    a.post_send_batch(&[imm; 32]).unwrap();
+    assert_eq!(a.poll_cq_batch(32).len(), 32);
+    let received = b.poll_recv_batch(64);
+    assert_eq!(received.len(), 32);
+    assert!(
+        received
+            .iter()
+            .all(|x| x.bytes == 8 && x.immediate == Some(u32::MAX))
+    );
+}

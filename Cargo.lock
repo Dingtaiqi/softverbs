@@ -25,7 +25,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "soft-rdma-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "soft-rdma-core",
  "soft-rdma-net",
@@ -35,11 +35,11 @@ dependencies = [
 
 [[package]]
 name = "soft-rdma-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "soft-rdma-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "soft-rdma-core",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "soft-rdma-shm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "soft-rdma-core",

@@ -4,6 +4,8 @@ pub mod verbs;
 use std::collections::VecDeque;
 use std::ops::{BitOr, Range};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
 fn id() -> u32 {
@@ -31,7 +33,8 @@ impl Access {
     pub const LOCAL_WRITE: Self = Self(1);
     pub const REMOTE_READ: Self = Self(2);
     pub const REMOTE_WRITE: Self = Self(4);
-    pub const ALL: Self = Self(7);
+    pub const REMOTE_ATOMIC: Self = Self(8);
+    pub const ALL: Self = Self(15);
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -89,6 +92,18 @@ pub enum Opcode {
     RdmaWrite = 3,
     RdmaWriteWithImm = 4,
     RdmaRead = 5,
+    // 6..=13 are reserved for SRD2 control messages.
+    AtomicCmpAndSwp = 14,
+    AtomicFetchAndAdd = 15,
+}
+
+impl Opcode {
+    pub fn is_atomic(self) -> bool {
+        matches!(self, Self::AtomicCmpAndSwp | Self::AtomicFetchAndAdd)
+    }
+    pub fn returns_data(self) -> bool {
+        self == Self::RdmaRead || self.is_atomic()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +145,25 @@ pub struct WorkRequest {
     pub rkey: u32,
     pub remote_offset: u64,
     pub immediate: u32,
+    /// Expected CAS value, or the unsigned wrapping increment for FAA.
+    pub compare_add: u64,
+    pub swap: u64,
+}
+
+impl WorkRequest {
+    /// The caller holds exclusive access to the validated remote word.
+    /// MR data is little endian on both supported targets.
+    pub fn apply_atomic(self, word: &mut [u8; 8]) -> Result<[u8; 8], Status> {
+        let old = *word;
+        let n = u64::from_le_bytes(old);
+        match self.opcode {
+            Opcode::AtomicCmpAndSwp if n == self.compare_add => *word = self.swap.to_le_bytes(),
+            Opcode::AtomicCmpAndSwp => {}
+            Opcode::AtomicFetchAndAdd => *word = n.wrapping_add(self.compare_add).to_le_bytes(),
+            _ => return Err(Status::BadOpcode),
+        }
+        Ok(old)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,14 +197,19 @@ impl MemoryRegion {
             rkey: 0,
             remote_offset: 0,
             immediate: 0,
+            compare_add: 0,
+            swap: 0,
         }
     }
     pub fn local_range(self, wr: &WorkRequest) -> Result<Range<usize>, Status> {
         if wr.lkey != self.lkey
-            || (matches!(wr.opcode, Opcode::Recv | Opcode::RdmaRead)
+            || ((wr.opcode == Opcode::Recv || wr.opcode.returns_data())
                 && !self.remote.access.contains(Access::LOCAL_WRITE))
         {
             return Err(Status::LocalAccessErr);
+        }
+        if wr.opcode.is_atomic() && (wr.len != 8 || !wr.local_offset.is_multiple_of(8)) {
+            return Err(Status::LocalLengthErr);
         }
         range(wr.local_offset, wr.len, self.remote.len).ok_or(Status::LocalLengthErr)
     }
@@ -186,6 +225,12 @@ impl RemoteRegion {
     ) -> Result<Range<usize>, Status> {
         let need = match opcode {
             Opcode::RdmaRead => Access::REMOTE_READ,
+            Opcode::AtomicCmpAndSwp | Opcode::AtomicFetchAndAdd => {
+                if len != 8 || !addr.is_multiple_of(8) {
+                    return Err(WC_REM_ACCESS_ERR);
+                }
+                Access::REMOTE_ATOMIC
+            }
             Opcode::RdmaWrite | Opcode::RdmaWriteWithImm => Access::REMOTE_WRITE,
             _ => return Err(Status::BadOpcode),
         };
@@ -208,28 +253,61 @@ pub enum QpState {
 
 #[derive(Debug)]
 pub struct CompletionQueue {
-    queue: VecDeque<WorkCompletion>,
+    queue: Mutex<VecDeque<WorkCompletion>>,
+    ready: Condvar,
     depth: usize,
 }
 impl CompletionQueue {
     pub fn new(depth: usize) -> Self {
         Self {
-            queue: VecDeque::new(),
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
             depth,
         }
     }
     pub fn full(&self) -> bool {
-        self.queue.len() >= self.depth
+        self.queue.lock().unwrap().len() >= self.depth
     }
-    pub fn push(&mut self, wc: WorkCompletion) -> Result<(), Status> {
-        if self.full() {
+    pub fn push(&self, wc: WorkCompletion) -> Result<(), Status> {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.len() >= self.depth {
             return Err(Status::QueueFull);
         }
-        self.queue.push_back(wc);
+        queue.push_back(wc);
+        drop(queue);
+        self.ready.notify_one();
         Ok(())
     }
-    pub fn poll(&mut self) -> Option<WorkCompletion> {
-        self.queue.pop_front()
+    pub fn poll(&self) -> Option<WorkCompletion> {
+        self.queue.lock().unwrap().pop_front()
+    }
+    pub fn poll_cq_batch(&self, max: usize) -> Vec<WorkCompletion> {
+        let mut queue = self.queue.lock().unwrap();
+        let n = queue.len().min(max);
+        queue.drain(..n).collect()
+    }
+    /// Consume one CQE. Check the fast path before reading the clock.
+    /// Rechecking the predicate under the producer lock prevents lost wakes.
+    pub fn wait_cq(&self, timeout: Duration) -> Option<WorkCompletion> {
+        if let Some(wc) = self.poll() {
+            return Some(wc);
+        }
+        if timeout.is_zero() {
+            return None;
+        }
+        let start = Instant::now();
+        for _ in 0..32 {
+            std::hint::spin_loop();
+            if let Some(wc) = self.poll() {
+                return Some(wc);
+            }
+        }
+        let mut queue = self.queue.lock().unwrap();
+        while queue.is_empty() {
+            let left = timeout.checked_sub(start.elapsed())?;
+            queue = self.ready.wait_timeout(queue, left).unwrap().0;
+        }
+        queue.pop_front()
     }
 }
 
@@ -280,7 +358,7 @@ impl QueuePair {
     where
         F: FnOnce(Range<usize>) -> Result<(), Status>,
     {
-        if self.cq.full() {
+        if self.cq.queue.get_mut().unwrap().len() >= self.cq.depth {
             return Err(Status::QueueFull);
         }
         if wr.opcode == Opcode::Recv {
@@ -291,16 +369,61 @@ impl QueuePair {
             .and_then(transfer)
             .err()
             .unwrap_or(Status::Success);
-        self.cq.push(WorkCompletion {
+        // Exclusive posting cannot race a waiter. Avoid locking or signalling.
+        self.cq.queue.get_mut().unwrap().push_back(WorkCompletion {
             id: wr.id,
             opcode: wr.opcode,
             status,
             bytes: if status == Status::Success { wr.len } else { 0 },
             immediate: None,
-        })
+        });
+        Ok(())
+    }
+    /// Reserve CQ capacity for the whole list before executing any WR.
+    /// A rejected WR is reported in order and does not stop later WRs.
+    pub fn post_send_batch(
+        &mut self,
+        mr: MemoryRegion,
+        wrs: &[WorkRequest],
+        mut transfer: impl FnMut(WorkRequest, Range<usize>) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        if wrs.len() > self.cq.depth - self.cq.queue.get_mut().unwrap().len() {
+            return Err(Status::QueueFull);
+        }
+        if wrs.iter().any(|wr| wr.opcode == Opcode::Recv) {
+            return Err(Status::BadOpcode);
+        }
+        for &wr in wrs {
+            self.post(mr, wr, |r| transfer(wr, r))?;
+        }
+        Ok(())
+    }
+    /// Validate the entire receive list before publishing to the transport.
+    pub fn post_recv_batch(
+        &mut self,
+        mr: MemoryRegion,
+        wrs: &[WorkRequest],
+        publish: impl FnOnce(&[WorkRequest]) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        if wrs.len() > self.cq.depth {
+            return Err(Status::QueueFull);
+        }
+        for wr in wrs {
+            if wr.opcode != Opcode::Recv {
+                return Err(Status::BadOpcode);
+            }
+            self.validate(mr, wr)?;
+        }
+        publish(wrs)
     }
     pub fn poll(&mut self) -> Option<WorkCompletion> {
-        self.cq.poll()
+        self.cq.queue.get_mut().unwrap().pop_front()
+    }
+    pub fn poll_cq_batch(&mut self, max: usize) -> Vec<WorkCompletion> {
+        self.cq.poll_cq_batch(max)
+    }
+    pub fn wait_cq(&self, timeout: Duration) -> Option<WorkCompletion> {
+        self.cq.wait_cq(timeout)
     }
 }
 
@@ -387,5 +510,69 @@ mod tests {
         assert_eq!(wc.status, Status::LocalLengthErr);
         assert_eq!(wc.bytes, 0);
         assert!(q.poll().is_none())
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn blocking_wait_wakes_and_preserves_order_under_backpressure() {
+        let cq = CompletionQueue::new(8);
+        assert_eq!(cq.wait_cq(Duration::ZERO), None);
+        let start = Instant::now();
+        assert_eq!(cq.wait_cq(Duration::from_millis(3)), None);
+        assert!(start.elapsed() >= Duration::from_millis(3));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(5));
+                for id in 0..1024 {
+                    let wc = WorkCompletion {
+                        id,
+                        opcode: Opcode::Recv,
+                        status: Status::Success,
+                        bytes: 8,
+                        immediate: Some(id as u32),
+                    };
+                    while cq.push(wc) == Err(Status::QueueFull) {
+                        thread::yield_now();
+                    }
+                }
+            });
+            for id in 0..1024 {
+                assert_eq!(cq.wait_cq(Duration::from_secs(2)).unwrap().id, id);
+            }
+        });
+        assert!(cq.poll_cq_batch(100).is_empty());
+    }
+
+    #[test]
+    fn atomic_permissions_are_independent() {
+        let pd = Device.alloc_pd();
+        let m = pd.register(16, Access::REMOTE_ATOMIC);
+        let r = m.remote();
+        for op in [Opcode::AtomicCmpAndSwp, Opcode::AtomicFetchAndAdd] {
+            assert_eq!(
+                m.local_range(&m.request(1, op, 8)),
+                Err(Status::LocalAccessErr)
+            );
+            assert_eq!(r.check(op, r.rkey, 8, 8), Ok(8..16));
+            let other = pd
+                .register(
+                    16,
+                    Access::REMOTE_READ | Access::REMOTE_WRITE | Access::LOCAL_WRITE,
+                )
+                .remote();
+            assert_eq!(other.check(op, other.rkey, 0, 8), Err(Status::RemAccessErr));
+        }
+        for op in [
+            Opcode::RdmaWrite,
+            Opcode::RdmaWriteWithImm,
+            Opcode::RdmaRead,
+        ] {
+            assert_eq!(r.check(op, r.rkey, 0, 8), Err(Status::RemAccessErr));
+        }
     }
 }

@@ -16,6 +16,13 @@ pub(crate) struct Ring<T: Copy> {
 }
 
 impl<T: Copy> Ring<T> {
+    pub fn available(&self) -> usize {
+        let used = self
+            .tail
+            .load(Relaxed)
+            .wrapping_sub(self.head.load(Acquire));
+        DEPTH.saturating_sub(used as usize)
+    }
     pub fn full(&self) -> bool {
         self.tail
             .load(Relaxed)
