@@ -1,4 +1,4 @@
-# soft-rdma-rs architecture
+# softverbs architecture
 
 This is a user-space, two-peer research transport. The data path is written in
 Rust. Neither hardware verbs nor a kernel driver are required.
@@ -15,7 +15,7 @@ Rust. Neither hardware verbs nor a kernel driver are required.
 
 ## Reliable sessions
 
-[SRD2](SRD2.md) is the shared implementation behind the soak and regression
+[SRD2](SRD2.md) is shared by the pipeline, chaos, soak and regression
 commands. The `soft-rdma-core` crate owns `Registry`, `Verbs` and the `Transport`
 trait. The `soft-rdma-net::v2` module owns the protocol and worker, with a
 connected UDP or RIO socket, a framed TCP stream or a `soft-rdma-shm::Channel`
@@ -23,10 +23,52 @@ as its endpoint. The two SHM layouts use separate names and sizes. The
 reliable channel copies frames between processes. The original alias layout
 below remains available for whole-region zero-copy experiments.
 
+## Execution, ownership and completion
+
+The core defines the WR, completion, key validation and the shared 64-bit
+arithmetic operation. The registered storage has two implementations.
+
+* The direct SHM `Endpoint` serializes payload mutations with the mapping's
+  cross-process guard. Atomic operations first detach aliases. They update
+  the peer word and place its prior value in the local MR under one guard.
+  Competing loads, stores and remote verbs use that guard too.
+* An SRD2 responder owns one `Verbs` registry for all session QPs. The single
+  owner executes each complete message with an exclusive borrow. The
+  compare, conditional store or wrapping addition and snapshot of the old
+  word therefore form a single operation across QPs. Each returned word
+  is part of the immutable reply image. The client scatters successful
+  results into registered memory before reporting completion.
+
+A session epoch and a QP number select a receive lane. Its message sequence
+is the starting PSN. The contiguous receive watermark advances only after
+reassembly. Earlier starts never enter the executor again. A duplicate can
+prompt a fast resend of a cached fragment, and the original reply timers
+continue to run. The next request on that QP confirms receipt of the previous
+reply. This bounds replay storage to one outstanding reply per QP. A new
+session cannot recover results from an old session.
+
+A data batch holds up to 64 WRs and consumes a single request/reply round trip
+on one QP. The server preflights the framing and response space, then processes
+each WR in sequence. Per-WR failures preserve ordering and have zero bytes.
+Earlier successful WRs remain committed. The application must use independent
+local output slots until it receives the response. Receive provisioning checks
+all entries and capacity before publishing any of them. Completion polling
+preserves FIFO order. See [the protocol](SRD2.md) for the size bounds.
+
+A shareable core `CompletionQueue` uses a mutex and condition variable.
+`wait_cq` consumes an available completion immediately. An empty queue gets
+32 spin hints before a timed predicate wait. The producer enqueues under the
+same lock, then wakes one waiter. The elapsed-time check applies across
+spurious wakes. A caller with exclusive QP ownership can post and poll its
+private CQ without taking a lock. Direct SHM receive waiting spins briefly
+before its shared futex or named event. SRD2 receive polling is an explicit
+operation on the remote queue.
+
 ## Legacy verbs contract
 
 A Device allocates protection domains. A PD registers an MR with distinct local
-and remote keys and local-write, remote-read and remote-write access bits. A QP
+and remote keys and independent local-write, remote-read, remote-write and
+remote-atomic access bits. A QP
 accepts local work only for its PD. Each operation addresses a bounded byte range
 relative to the MR base. The offset plus length must fit even on overflow. Reject
 bad local access, remote access, receive starvation and queue pressure before
@@ -63,6 +105,7 @@ An IPv4 connected datagram pairs a requester with a responder. Windows can use
 the RIO backend explicitly, while UDP works on both platforms. A fixed 40-byte
 network-order header carries an opcode, status/flags, PSN, destination QP, rkey,
 MR-relative VA, length, immediate data and CRC32. The maximum payload is 16 KiB.
+SRD1 supports its original opcodes only. Its client rejects atomic requests.
 The receiver checks framing, checksum, opcode, sequence, QP and MR access before
 dispatch. Each request waits for its own response. Timeouts fail the run.
 No hardware RoCE interoperability, IP fragmentation handling above UDP, packet

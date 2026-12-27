@@ -1,9 +1,51 @@
 # softverbs
 
-User-space RDMA semantics on Linux and Windows x86_64. The recommended
-[SRD2 API and acceptance guide](SRD2.md) covers multiple registered regions,
-concurrent QPs, scatter/gather, 4 MiB operations, selective retransmission,
-heartbeat failure detection and the native two-process soak.
+Version 0.2.0 implements software RDMA semantics on Linux and Windows x86_64.
+[SRD2](SRD2.md) carries SEND, READ, WRITE, WRITE_WITH_IMM, 64-bit compare
+and swap (CAS) and fetch and add (FAA) over a shared-memory channel, UDP,
+TCP or Windows Winsock Registered I/O (RIO). It supports multiple registered
+regions, independent QPs, ordered batching on a single QP, scatter/gather,
+4 MiB operations and selective retransmission. Use cooperating peers on a
+trusted network. This software does not implement hardware RoCE.
+
+## Version 0.2.0 checks
+
+Build the release binary below and run these from its directory. Use
+`soft-rdma-bench.exe` on Windows. Each pipeline run launches a child responder.
+The default payload is 64 bytes and all atomics operate on eight-byte words.
+
+```sh
+soft-rdma-bench pipeline shm 1000000 1
+soft-rdma-bench pipeline shm 1000000 8
+soft-rdma-bench pipeline udp 1000000 16
+soft-rdma-bench pipeline udp 1000000 32
+soft-rdma-bench pipeline tcp 1000000 32
+soft-rdma-bench chaos udp
+soft-rdma-bench idle 1000
+```
+
+Repeat the four depths with each backend. On Windows include
+`soft-rdma-bench pipeline rio 1000000 32` and `soft-rdma-bench chaos rio`.
+Linux has no RIO backend. Selecting an unsupported backend returns an error.
+
+* `pipeline BACKEND COUNT QD [BYTES]` sends one ordered request containing
+  up to QD real work requests on one QP. It checks payloads, receive IDs,
+  immediate data, atomic old values, final words and resource release. The
+  CSV reports full completion latency and the throughput contribution of
+  each operation in the mix. [Timing and limits](SRD2.md#single-qp-pipeline)
+  explain how to compare depths and interpret the final verification READ.
+* `chaos BACKEND` drops individual atomic and immediate requests, replies
+  and ACKs. It compares cached wire images and checks execution counts,
+  reordered fragmented batches and the final remote bytes.
+* `idle [MILLISECONDS]` compares busy polling and adaptive `wait_cq` on
+  the same completion queue. It measures ready-queue latency and idle CPU
+  time for the calling thread. It does not measure a network process.
+* Use `MemoryRegion::request` to initialize WRs. Struct literals from 0.1
+  need the new `compare_add` and `swap` fields. Set both to zero for
+  non-atomic operations. `Access::ALL` now also includes `REMOTE_ATOMIC`.
+  Use matching 0.2 peers for these extensions.
+
+## Multi-QP and failure regressions
 
 ```sh
 soft-rdma-bench soak shm 100000 256 4
@@ -45,7 +87,7 @@ is intentionally outside Git and will be removed by cargo clean.
 
 Use the release executable for measurements. On Windows run the matching
 `soft-rdma-bench.exe`. The original `verify` and `run` commands retain their SRD1 and alias-mapping
-contracts for comparison. Use `soak` and `regress` for SRD2.
+contracts for comparison. Use `pipeline`, `chaos`, `soak` and `regress` for SRD2.
 
 ```sh
 soft-rdma-bench verify

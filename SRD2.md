@@ -32,6 +32,85 @@ $p = Start-Process -FilePath .\soft-rdma-bench.exe -ArgumentList 'soak','rio','1
 if ($p.ExitCode -ne 0) { throw "RIO failed with exit code $($p.ExitCode)" }
 ```
 
+## Single-QP pipeline
+
+Run the following matrix from the release executable's directory. Include
+`rio` on Windows, where the same commands work with the `.exe` suffix.
+Selecting RIO on Linux returns an unsupported-backend error. Each invocation
+uses a new peer. The SHM backend uses the reliable `Channel` mapping.
+
+```sh
+for backend in shm udp tcp
+do
+  for depth in 1 8 16 32
+  do
+    ./soft-rdma-bench pipeline "$backend" 1000000 "$depth" 64
+  done
+  ./soft-rdma-bench chaos "$backend"
+done
+./soft-rdma-bench idle 1000
+```
+
+`pipeline BACKEND COUNT QD [BYTES]` accepts a multiple of eight from 8 × QD
+to 10,000,000, QD in {1, 8, 16, 32} and 8–65,536 payload bytes, default 64.
+After a separate warmup of 16 × QD operations, the measured process pair
+uses one QP. Each round posts eight homogeneous bursts. Each burst is one
+encoded batch containing QD distinct WRs and one reply containing all their
+results. The final round may use fewer WRs. Both endpoints report and compare
+the batch count and peak WR count. `peak_pending` counts active QPs,
+`peak_batch` counts the highest number of WRs awaiting the same reply and
+`peak_window` counts outstanding fragments. These quantities are independent.
+
+| Ordered burst | Checked effect |
+| --- | --- |
+| WRITE, READ | Each slot contains the exact generated payload |
+| SEND, READ | Each posted target contains the payload and returns the expected receive ID |
+| WRITE_WITH_IMM, READ | The addressed MR contains the payload and the one-byte receive credit yields the correct 32-bit value |
+| FAA, CAS | Per-slot old words match the model, including wraparound and intentional CAS misses |
+
+One million measured WRs include 125,000 each of WRITE, SEND, WRITE_WITH_IMM,
+FAA and CAS, plus 375,000 READs. The receive CQ supplies 250,000 completions.
+A final independent READ checks every atomic word outside the measured run.
+Thus both session totals include exactly one extra operation. The command
+fails on any discrepancy, retained registration, pending CQE or growth in
+the tracked resources. Use exit status zero and retain stderr with the CSV.
+
+The timer around `post_send_batch` includes encoding, worker handoff,
+reassembly, execution and result scatter. A burst exposes its completions
+together, so every WR in it records the full elapsed time. No latency is
+divided by QD. Percentiles use nearest rank over these WR samples. The
+`batches` column gives the number of independent timing intervals. The
+`bytes` column is total logical bytes for the row, counting each atomic as
+eight. Rates use the full wall time including data generation, provisioning,
+polling and validation. Per-opcode rows describe contributions to mixed
+throughput. The `mixed` row is the total.
+
+### Replay and idle checks
+
+`chaos BACKEND` applies deterministic faults after SRD2 encoding in both
+processes. It targets an FAA, a matching CAS, a mismatching CAS and an
+immediate write. For each, the first request, first reply and first reply ACK
+are lost. It also duplicates the first retransmitted request, compares every
+retry byte for byte with the first image and waits for a second ACK before
+issuing new work. Two further batches each combine 31 atomics with a
+1,536-byte READ. In both directions the second fragment is sent twice before
+the first. A passing run checks all 65 prior words, the final word 379,
+the immediate CQE and exactly 69 executed data WRs. The
+[atomic integration tests](soft-rdma-net/tests/atomic.rs) also hold a reply
+across another QP's mutation and require the original old value on replay.
+
+`idle [MILLISECONDS]` runs busy polling and `CompletionQueue::wait_cq` on
+the same local CQ. Choose 10 through 60,000 milliseconds per method, default
+1,000. The hot test alternates method order for 1,000 warmup and 20,000
+measured pairs. Each sample divides the time to consume 64 ready CQEs by
+64 and excludes enqueue time. The empty-CQ test reads the calling thread's
+runtime from Linux `/proc/thread-self/schedstat` or Windows `GetThreadTimes`.
+The reported CPU percent is that runtime divided by elapsed wall time.
+Counter granularity may round short waits down to zero. This measures one CQ
+consumer without any traffic or transport worker.
+
+## Multi-QP soak and regressions
+
 ### Reading a soak
 
 * `soak BACKEND COUNT [BYTES] [QPS]` defaults to 256 bytes and four QPs.
@@ -130,11 +209,66 @@ See [the concurrent UDP integration test](soft-rdma-net/tests/srd2.rs) and
 | Limit | Value |
 | --- | --- |
 | Registered storage per registry | 256 MRs, 8 MiB each, 128 MiB aggregate |
-| Work request | 32 SGEs, 4 MiB total |
+| Single work request | 32 SGEs, 4 MiB total, one 8-byte SGE for atomics |
+| Batch | Up to 64 WRs, one SGE per WR |
+| Encoded request and reply | Each at most 4 MiB + 64 bytes including record headers |
 | Active data QPs | 16 per session |
 | Receive and completion queues | 64 entries each per QP |
 | In-flight data | 12 fragments per QP and direction |
 | SHM mailbox | 64 frames per direction |
+
+### Access and status
+
+The access bits are LOCAL_WRITE (1), REMOTE_READ (2), REMOTE_WRITE (4) and
+REMOTE_ATOMIC (8). `Access::ALL` grants all four. The server can limit
+registration with the access ceiling given to `serve`. Keys are scoped to
+their owning registry. A revoked key cannot be reused.
+
+| Operation | Local memory | Remote requirement | Receive CQ |
+| --- | --- | --- | --- |
+| SEND | Readable source | Posted writable capacity | One completion without immediate |
+| READ | LOCAL_WRITE destination | REMOTE_READ | None |
+| WRITE | Readable source | REMOTE_WRITE | None |
+| WRITE_WITH_IMM | Readable source | REMOTE_WRITE and a receive credit | One completion with `Some(immediate)`, including zero |
+| CAS, FAA | One LOCAL_WRITE destination | REMOTE_ATOMIC | None |
+
+Remote provisioning of a receive via SRD2 additionally requires REMOTE_WRITE
+on the receive buffer. An immediate write uses its target offset and rkey,
+leaves the receive buffer alone and reports the actual write length. A failed
+operation leaves the receive posted. Missing credit, a full CQ and an
+undersized SEND target return `ReceiverNotReady`, `QueueFull` and
+`LocalLengthErr` respectively.
+
+An atomic WR has length eight and both offsets are multiples of eight.
+MR words use little-endian byte order. For CAS the current word is compared
+to `compare_add` and replaced by `swap` only for a match. FAA adds
+`compare_add` modulo 2^64. Both return the original word in the local MR
+and report eight completed bytes. A CAS mismatch is successful. A bad
+local key or unwritable result returns `LocalAccessErr`. A bad local size,
+alignment or range returns `LocalLengthErr`. An unknown rkey, absent remote
+permission, misaligned remote word, overflow or out-of-range target returns
+`RemAccessErr`. Work failures report zero bytes.
+
+### Batches
+
+* `Queue::post_send_batch(&mut registry, &wrs)` uses each WR's local key and
+  offset. Inputs are gathered before transmission. Use distinct output slots
+  and submit dependent local work in a later batch. Only locally valid WRs
+  travel. The result includes one completion per original WR in input order.
+  Remote operations execute in list order, including accesses to a shared
+  remote word. Framing errors reject the batch before execution. Individual
+  work errors allow later WRs to execute. A transport failure can leave
+  results unknown.
+* `Queue::post_recv_batch(&[(id, RemoteSge)])` validates the full list before
+  posting. `Queue::poll_cq_batch(max)` returns up to 64 receive completions
+  in FIFO order. An empty poll yields an empty vector. Use `post_receive`
+  for a receive spanning multiple SGEs.
+* The direct SHM endpoint uses `post_send_batch`, `post_recv_batch`,
+  `poll_cq_batch` for local sends and `poll_recv_batch` for peer arrivals.
+  `wait_receive(timeout)` uses its platform wake mechanism. A shared local
+  `CompletionQueue` can be placed in an `Arc`. A producer calls `push`
+  and the consumer calls `wait_cq(timeout)` to consume one CQE or return
+  `None` at timeout. A zero timeout performs one poll.
 
 ## Ordering and recovery
 
@@ -168,9 +302,13 @@ advances the window. The sender releases the acknowledged prefix and skips
 selectively acknowledged slots when individual timers expire. Initial timeout
 is 8 ms, doubling to a 512 ms cap, with at most eight retries. OS scheduling can
 delay wakeups. The receiver executes only a completely reassembled request.
-The reply retains the read snapshot or status until acknowledged or superseded
-by the next request. A reply implicitly acknowledges its request. Duplicate
-completed messages are acknowledged without re-execution. After FIN the client
+Within an epoch, (QP, starting PSN) identifies a message. The receiver rejects
+older starts before dispatch, even after clearing a reply. The outstanding
+reply retains the original READ snapshots, CAS and FAA old values and statuses
+until acknowledged or superseded by the next request. A reply implicitly
+acknowledges its request. A duplicate completed request can trigger one fast
+resend of a cached fragment. Further resends use the existing timers. Duplicate
+replies are acknowledged without producing a second completion. After FIN the client
 waits up to 100 ms to re-acknowledge duplicate closing replies.
 
 The idle requester sends a heartbeat after 250 ms without submitted work.
@@ -183,3 +321,34 @@ endpoint can reclaim it even after the creator receives SIGKILL. A later close
 from the old session cannot unlink a replacement. Use unique names. If no
 endpoint can finish cleanup (for example, both processes die or the creator
 dies before attachment), the named object can remain until manual cleanup.
+
+## Version 0.2 data messages
+
+All numeric header fields and operands use big-endian byte order. MR payload
+and result bytes travel unchanged. An atomic old word is therefore eight
+little-endian bytes. The opcode values 6 through 13 remain reserved for the
+existing control operations. Use matching software versions for the extensions.
+
+| Data request field | Bytes |
+| --- | --- |
+| Opcode | 0..1, SEND 1, WRITE 3, WRITE_WITH_IMM 4, READ 5, CAS 14 or FAA 15 |
+| Remote key | 1..5 |
+| Remote byte offset | 5..13 |
+| Length | 13..17 |
+| Immediate value | 17..21 |
+| Body | Source bytes for SEND and writes, empty for READ |
+| Atomic body | 21..29 compare/add, 29..37 swap, ignored for FAA |
+
+Each single reply starts with a one-byte status. Only successful READ,
+CAS and FAA replies append MR data. A batch message begins with a one-byte
+opcode and one-byte count. A successful batch reply starts with zero status
+and uses the layout below. A failed batch returns one status byte.
+
+| Opcode | Records in request | Successful reply after status |
+| --- | --- | --- |
+| 16, data batch | Each record has a four-byte length and one complete data request | Count followed by length-prefixed single replies in order |
+| 17, post receives | Each record carries ID (8), rkey (4), offset (8) and length (4) | Empty |
+| 18, poll receives | Count is the requested maximum, no records | Actual count and records containing ID (8), length (4), immediate-present (1) and immediate (4) |
+
+A batch may contain 1–64 entries and may not nest. The receiver validates all
+record boundaries and bounds the maximum reply before executing any WR.
