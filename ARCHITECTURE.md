@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # softverbs architecture
 
-Version 0.4.1 is a user-space, two-peer research transport. The data path is written in
+Version 0.5.0 is a user-space, two-peer research transport. The data path is written in
 Rust. Neither hardware verbs nor a kernel driver are required.
 
 ```text
@@ -17,6 +17,28 @@ Rust. Neither hardware verbs nor a kernel driver are required.
                       v
                 soft-rdma-core      PD / MR / QP / SRQ / CQ / WR / WC
 ```
+
+## Atomic memory and CQ edge selection
+
+An MR owns an aligned logical byte range. Copy-on-write snapshots receive
+the same alignment after relocation. In the mapped alias transport a shared
+critical section detaches aliases before the operation. SRD2 uses one
+ordered responder across the QPs and the exclusive registration borrow
+covers each read-modify-write. On both x86-64 targets CAS and FAA execute
+on the registered word through `AtomicU64`. A failed CAS returns the
+observed old value and still completes successfully. The locks also
+serialize ordinary data copies with the word instruction. The adapter
+continues to mirror user buffers while holding its per-context writer
+lock, with user permissions checked before any mirror transfer.
+The atomic guarantee covers operations posted to one responder. It does
+not coordinate independent application writes to a borrowed C buffer.
+
+A filtered CQ arm holds one reserved slot until a solicited receive or
+any error WC arrives. Only entries added by that publication determine
+eligibility. The existing FIFO, cookie and event debt remain per CQ.
+A waiter clones its channel before blocking. On wake the adapter checks
+object identity again before publishing pointers. Closing the last free
+channel therefore wakes sleepers without waiting on the owner mutex.
 
 ## Protocol checks
 

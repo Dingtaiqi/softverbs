@@ -28,7 +28,7 @@ use std::{
     io,
     ops::Range,
     sync::atomic::{
-        AtomicU32,
+        AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
     time::{Duration, Instant},
@@ -76,6 +76,15 @@ struct Payload {
     slot: [u32; 2],
     bytes: [[u8; CAPACITY]; 2],
 }
+// Neither padding nor an alias detach may move a word off its natural
+// boundary. The payload lives in a page-aligned shared mapping.
+const _: () = {
+    assert!(align_of::<Payload>() >= align_of::<AtomicU64>());
+    assert!(std::mem::offset_of!(Payload, bytes).is_multiple_of(align_of::<AtomicU64>()));
+    assert!(CAPACITY.is_multiple_of(align_of::<AtomicU64>()));
+    assert!(align_of::<AtomicU64>() <= 8);
+};
+
 impl Payload {
     fn index(&self, side: usize) -> usize {
         self.slot[side] as usize & 1
@@ -305,10 +314,18 @@ impl Endpoint {
                     p.distinct(side);
                     let dst = p.index(peer);
                     let src = p.index(side);
-                    let word = (&mut p.bytes[dst][remote])
+                    let word: &mut [u8; 8] = (&mut p.bytes[dst][remote])
                         .try_into()
                         .map_err(|_| Status::RemAccessErr)?;
-                    let old = wr.apply_atomic(word)?;
+                    let old = if cfg!(target_endian = "little") {
+                        // SAFETY: both mapped slots are aligned, remote was
+                        // validated as an aligned 8-byte range and Layout::data
+                        // excludes byte copies and alias changes across processes.
+                        let ptr = word.as_mut_ptr().cast::<u64>();
+                        wr.atomic_rmw(unsafe { AtomicU64::from_ptr(ptr) })?
+                    } else {
+                        wr.apply_atomic(word)?
+                    };
                     p.bytes[src][local].copy_from_slice(&old);
                 } else if wr.opcode == Opcode::RdmaRead {
                     p.transfer(peer, remote, local, whole)

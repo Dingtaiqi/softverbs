@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # softverbs
 
-Version 0.4.1 implements software RDMA semantics on Linux and Windows x86_64.
+Version 0.5.0 implements software RDMA semantics on Linux and Windows x86_64.
 [SRD2](SRD2.md) carries SEND, READ, WRITE, WRITE_WITH_IMM, 64-bit compare
 and swap (CAS) and fetch and add (FAA) over a shared-memory channel, UDP,
 TCP or Windows Winsock Registered I/O (RIO). It supports multiple registered
@@ -10,7 +10,7 @@ one QP, scatter/gather, sliding credits for independent 4 MiB operations,
 shared receive queues, RTT-gradient feedback and selective retransmission. Use cooperating peers on a
 trusted network. This software does not implement hardware RoCE.
 
-## Version 0.4.1
+## Version 0.5.0
 
 The [C99 interface](include/softverbs.h) retains ABI 1 and the previous
 structure layouts. The [V5 client](softverbs-ffi/tests/v5.c) shows two
@@ -124,8 +124,35 @@ accepted WRs stay committed. After loss of the peer, event retrieval can
 report EIO and the session retires pending receives. Release child objects
 before closing the context. A failed final FIN can report EIO even though
 the context has been released. There is no system libibverbs binary ABI,
-device file descriptor, inline data or solicited-only notification.
+device file descriptor or inline data.
 The adapter uses SRD2 mirror copies of registered ranges.
+
+#### Atomic completions and channel notifications
+
+Each CAS or wrapping FAA uses one aligned eight-byte SGE and an aligned
+eight-byte target. Register the result for local write and the target for
+remote atomic access plus local write. CAS returns the original word
+even on a comparison miss. The [independent consumer](softverbs-ffi/tests/atomic_events.c)
+checks error WCs, preservation of rejected targets and filtered wakeups.
+
+One channel can serve several CQs. A nonzero second argument to
+`ibv_req_notify_cq`
+selects failed WCs and receives marked by an `IBV_SEND_SOLICITED` SEND
+or WRITE_WITH_IMM. Ordinary success keeps this arm active. A successful
+send never satisfies a filtered arm. A repeat request keeps the wider
+subscription and occupies one slot. Retrieve a CQ and the context supplied
+at creation with `ibv_get_cq_event`. Use `sv_ibv_get_cq_event_ms` with zero
+to poll or a finite millisecond budget for a bounded wait. Error returns
+leave output slots unchanged. Each delivered event must be acknowledged
+on its own CQ. Unacknowledged events make teardown return EBUSY. After
+releasing the last CQ, channel destruction wakes blocked callers with
+EINVAL. Join those threads before closing the device.
+
+The 0.4.1 test program for this adapter explicitly expects a nonzero
+filter to fail. Applications relying on that old behavior can set
+`SOFTVERBS_IBV_LEGACY_NOTIFY=1` before opening their context. This
+process setting only restores rejection of nonzero filters. Leave it unset
+for new programs. All 73 public symbols retain their signatures.
 
 For shared receives, use `ibv_create_srq`, set `ibv_qp_init_attr.srq`
 on QPs in the same PD and post with `ibv_post_srq_recv`. After
@@ -139,7 +166,7 @@ library and the following C99 checks.
 
 ```sh
 win=target/x86_64-pc-windows-gnu/release
-for test in v4 v5 ibv ibv_v5
+for test in v4 v5 ibv ibv_v5 atomic_events
 do
     gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
         -fsanitize=address,undefined -no-pie -Iinclude "softverbs-ffi/tests/$test.c" \
@@ -150,7 +177,7 @@ do
 done
 ```
 
-Run `softverbs-v4`, `softverbs-v5`, `softverbs-ibv` and `softverbs-ibv_v5` separately for their private
+Run `softverbs-v4`, `softverbs-v5`, `softverbs-ibv`, `softverbs-ibv_v5` and `softverbs-atomic_events` separately for their private
 sessions. For an external pair, start `softverbs-v4 --serve tcp 48103`
 and then run `softverbs-ibv --connect tcp 48103` in a second terminal.
 Other matching endpoint arguments are `shm NAME`, `udp 48103 48104`
@@ -218,7 +245,7 @@ int main(void) {
   for shared CQs, failed sessions and shutdown. Close all contexts and join
   all caller threads before unloading the library.
 
-## Version 0.4.1 checks
+## Version 0.5.0 checks
 
 The [protocol contract checks](PROTOCOL_ROBUSTNESS.md) run as nine tests
 within `cargo test --offline --locked --workspace`. The same checks also

@@ -131,7 +131,9 @@ static void run(struct ibv_context *ctx) {
     struct ibv_cq *rx=ibv_create_cq(ctx,8,&second,ch,0);
     CHECK(tx && rx && tx->cqe==4 && tx->channel==ch && tx->cq_context==&first);
     CHECK(!ibv_create_cq(ctx,0,NULL,ch,0));
-    CHECK(ibv_req_notify_cq(tx,1)!=0);
+    const char *legacy=getenv("SOFTVERBS_IBV_LEGACY_NOTIFY");
+    if(legacy && !strcmp(legacy,"1")) CHECK(ibv_req_notify_cq(tx,1)==EINVAL);
+    else OK(ibv_req_notify_cq(tx,1));
     CHECK(ibv_destroy_comp_channel(ch)!=0);
     CHECK(sv_ibv_get_cq_event_ms(ch,&got,&cookie,1)==-1 && errno==EAGAIN);
     struct ibv_qp *q=make_qp(a,tx,0),*peer=make_qp(b,rx,1);

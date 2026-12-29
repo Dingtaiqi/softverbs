@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # SRD2 sessions
 
-Version 0.4.1 retains the SRD2 user-space protocol for trusted peers with a compatible software
+Version 0.5.0 retains the SRD2 user-space protocol for trusted peers with a compatible software
 endpoint. It runs over connected IPv4 UDP, Windows Winsock RIO, a framed TCP
 stream or a private duplex named mapping. It implements software credit
 control and reliable ordering. It provides no authentication, encryption
@@ -212,7 +212,7 @@ Pure jitter or isolated packet loss may show little benefit from feedback.
 
 ### Paired V4 and V5 measurements
 
-Version 0.4.1 keeps V4 as the default. Use `Client::connect_mode` and
+Version 0.5.0 keeps V4 as the default. Use `Client::connect_mode` and
 `serve_mode` or `serve_observed_mode` with `CcMode::V5` at both ends.
 The C selector is `SV_CC_V5`. Fixed and V5 mode together are rejected.
 There is no new header field or mode negotiation.
@@ -475,6 +475,15 @@ local key or unwritable result returns `LocalAccessErr`. A bad local size,
 alignment or range returns `LocalLengthErr`. An unknown rkey, absent remote
 permission, misaligned remote word, overflow or out-of-range target returns
 `RemAccessErr`. Work failures report zero bytes.
+
+A responder binds the current session epoch, QP and start PSN to one
+execution. While the result is awaiting acknowledgement, a duplicate of
+that request can prompt an immediate retransmission of the saved reply.
+The reply carries the old value observed by the first operation, even
+after a different QP has changed the word. Later repair uses the
+ordinary fragment timers. An older PSN never enters the execution engine
+again. This scope ends at session loss. Applications must reconcile any
+unconfirmed effects before reconnecting.
 
 ### Independent requests
 

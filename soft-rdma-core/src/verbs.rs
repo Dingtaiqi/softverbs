@@ -44,16 +44,50 @@ impl MemoryRegion {
     }
 }
 
+// Vec<u8> alone promises byte alignment. Reserve up to seven extra bytes
+// and expose only the logical MR so even a snapshot followed by copy-on-write
+// keeps the base aligned. The registry itself remains entirely safe Rust.
+struct Storage {
+    allocation: Vec<u8>,
+    first: usize,
+}
+impl Storage {
+    fn new(size: usize) -> Self {
+        let mut allocation = vec![0; size + 7];
+        let first = allocation.as_ptr().align_offset(8);
+        allocation.truncate(size + first);
+        Self { allocation, first }
+    }
+}
+impl std::ops::Deref for Storage {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.allocation[self.first..]
+    }
+}
+impl std::ops::DerefMut for Storage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.allocation[self.first..]
+    }
+}
+impl Clone for Storage {
+    fn clone(&self) -> Self {
+        let mut next = Self::new(self.len());
+        next.copy_from_slice(self);
+        next
+    }
+}
+
 struct Allocation {
     mr: MemoryRegion,
-    data: Arc<Vec<u8>>,
+    data: Arc<Storage>,
 }
 
 /// A validated read-only range. Holding a snapshot pins the old contents, not
 /// the registration. A later scatter or deregistration cannot change the
 /// bytes of a request awaiting a transmit credit.
 pub struct ReadSnapshot {
-    data: Arc<Vec<u8>>,
+    data: Arc<Storage>,
     range: Range<usize>,
 }
 
@@ -97,7 +131,7 @@ impl Registry {
             mr.lkey(),
             Allocation {
                 mr,
-                data: Arc::new(vec![0; n]),
+                data: Arc::new(Storage::new(n)),
             },
         );
         self.by_remote.insert(mr.remote().rkey, mr.lkey());
@@ -379,6 +413,19 @@ impl Verbs {
         wr: WorkRequest,
         payload: &[u8],
     ) -> Result<Vec<u8>, Status> {
+        self.execute_with_atomic(qpn, wr, payload, WorkRequest::apply_atomic)
+    }
+    /// Inject the transport's native word primitive only after the same
+    /// queue, remote key, permission, alignment and length checks as execute.
+    /// The exclusive MR borrow covers both the mutation and capture of its
+    /// old value. Other QPs, byte copies and read snapshots cannot race it.
+    pub fn execute_with_atomic(
+        &mut self,
+        qpn: u32,
+        wr: WorkRequest,
+        payload: &[u8],
+        atomic: impl FnOnce(WorkRequest, &mut [u8; 8]) -> Result<[u8; 8], Status>,
+    ) -> Result<Vec<u8>, Status> {
         let lane = self.lanes.get_mut(&qpn).ok_or(Status::InvalidState)?;
         let n = wr.len as usize;
         if n > MAX_TRANSFER || payload.len() != if wr.opcode.returns_data() { 0 } else { n } {
@@ -421,7 +468,7 @@ impl Verbs {
             let data = &mut Arc::make_mut(bytes)[r];
             if wr.opcode.is_atomic() {
                 let word = data.try_into().map_err(|_| Status::RemAccessErr)?;
-                return Ok(wr.apply_atomic(word)?.to_vec());
+                return Ok(atomic(wr, word)?.to_vec());
             }
             data.copy_from_slice(payload);
         }
@@ -441,6 +488,44 @@ impl Verbs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_data_survives_cow_and_rejected_requests_never_enter_rmw() {
+        let mut engine = Verbs::default();
+        let qp = engine.open().unwrap();
+        for n in [8, 9, 15, 16, 1025] {
+            let r = engine.register(n, Access::ALL).unwrap();
+            let allocation = engine.memory.resolve(r.rkey).unwrap();
+            let first = allocation.sge(0, 8);
+            let snap = engine.memory.snapshot(first).unwrap();
+            assert_eq!(snap.as_ref().as_ptr().align_offset(8), 0);
+            let mut wr = allocation.request(0, Opcode::AtomicFetchAndAdd, 8);
+            wr.rkey = r.rkey;
+            wr.compare_add = 99;
+            let old = engine
+                .execute_with_atomic(qp, wr, &[], |req, bytes| {
+                    assert_eq!(bytes.as_ptr().align_offset(8), 0);
+                    req.apply_atomic(bytes)
+                })
+                .unwrap();
+            assert_eq!(old, 0u64.to_le_bytes());
+            assert_eq!(snap.as_ref(), 0u64.to_le_bytes());
+            assert_eq!(engine.memory.gather(&[first]).unwrap(), 99u64.to_le_bytes());
+            assert_eq!(engine.allocated().1, n as usize);
+            wr.remote_offset = 1;
+            assert_eq!(
+                engine.execute_with_atomic(qp, wr, &[], |_, _| unreachable!()),
+                Err(Status::RemAccessErr)
+            );
+            wr.remote_offset = 0;
+            engine.deregister(r.rkey).unwrap();
+            assert_eq!(
+                engine.execute_with_atomic(qp, wr, &[], |_, _| unreachable!()),
+                Err(Status::RemAccessErr)
+            );
+            assert_eq!(engine.allocated().1, 0);
+        }
+    }
 
     #[test]
     fn stale_keys_permissions_and_atomic_scatter() {

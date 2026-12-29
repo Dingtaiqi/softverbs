@@ -119,10 +119,15 @@ extern "C" fn ibv_destroy_cq(cq: Ptr) -> i32 {
 extern "C" fn ibv_req_notify_cq(cq: Ptr, solicited_only: i32) -> i32 {
     op(|| {
         with(cq, |_, s| {
-            if solicited_only != 0 {
+            if solicited_only != 0 && s.legacy_notify {
                 return Err(ARG);
             }
-            s.cqs.get(&(cq as usize)).ok_or(HANDLE)?.cq.binding()?.arm()
+            s.cqs
+                .get(&(cq as usize))
+                .ok_or(HANDLE)?
+                .cq
+                .binding()?
+                .arm_for(solicited_only != 0)
         })
     })
 }

@@ -230,3 +230,49 @@ fn failed_atomics_and_invalid_batches_have_no_effect() {
             .all(|x| x.bytes == 8 && x.immediate == Some(u32::MAX))
     );
 }
+
+#[test]
+fn hardware_atomics_respect_independent_rights_and_both_slot_offsets() {
+    use Opcode::*;
+    for (suffix, access, success) in [
+        ("atomic_only", Access::REMOTE_ATOMIC, true),
+        (
+            "ordinary",
+            Access::REMOTE_WRITE | Access::REMOTE_READ,
+            false,
+        ),
+    ] {
+        let name = format!("{}_{}", std::process::id(), suffix);
+        let mut a = Endpoint::create(&name, 25, Access::LOCAL_WRITE).unwrap();
+        let b = Endpoint::open(&name, 25, access).unwrap();
+        a.store(8, &u64::MAX.to_le_bytes()).unwrap();
+        let mut wr = a.mr().request(1, AtomicCmpAndSwp, 8);
+        wr.rkey = b.mr().remote().rkey;
+        wr.remote_offset = 16;
+        wr.local_offset = 8;
+        wr.swap = 42;
+        for op in [AtomicCmpAndSwp, AtomicFetchAndAdd] {
+            wr.opcode = op;
+            wr.compare_add = if op == AtomicFetchAndAdd { 9 } else { 0 };
+            a.post(wr).unwrap();
+            let completion = a.poll().unwrap();
+            assert_eq!(completion.opcode, op);
+            assert_eq!(
+                (completion.status, completion.bytes),
+                if success {
+                    (Status::Success, 8)
+                } else {
+                    (Status::RemAccessErr, 0)
+                }
+            );
+        }
+        let mut result = [0; 8];
+        a.load(8, &mut result).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(result),
+            if success { 42 } else { u64::MAX }
+        );
+        b.load(16, &mut result).unwrap();
+        assert_eq!(u64::from_le_bytes(result), if success { 51 } else { 0 });
+    }
+}

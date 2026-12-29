@@ -30,6 +30,7 @@ const CAP: usize = 4096;
 struct Sub {
     cookie: u64,
     armed: bool,
+    solicited_only: bool,
     pending: usize,
     borrowed: u64,
 }
@@ -174,30 +175,40 @@ impl Binding {
     // Reserve one event slot at arm time. A successful arm can never silently
     // lose an event because a different CQ filled the same channel.
     pub fn arm(&self) -> Result<()> {
+        self.arm_for(false)
+    }
+
+    pub fn arm_for(&self, solicited_only: bool) -> Result<()> {
         let mut state = self.channel.state.lock().unwrap();
         if let Some(err) = state.error {
             return Err(err);
         }
-        let sub = state.subscribers.get(&self.cq).ok_or(HANDLE)?;
+        let sub = state.subscribers.get_mut(&self.cq).ok_or(HANDLE)?;
         if sub.armed {
+            // A repeat arm consumes no slot. Keep the union of interests:
+            // an ordinary arm must never be narrowed by a later filtered arm.
+            sub.solicited_only &= solicited_only;
             return Ok(());
         }
-        if state.armed + state.queue.len() >= CAP || sub.borrowed >= u64::MAX - CAP as u64 {
+        let borrowed = sub.borrowed;
+        if state.armed + state.queue.len() >= CAP || borrowed >= u64::MAX - CAP as u64 {
             return Err(FULL);
         }
         let reserved = state.armed + 1;
         state.queue.reserve(reserved);
         state.armed = reserved;
-        state.subscribers.get_mut(&self.cq).unwrap().armed = true;
+        let sub = state.subscribers.get_mut(&self.cq).unwrap();
+        sub.armed = true;
+        sub.solicited_only = solicited_only;
         Ok(())
     }
 
-    pub fn fire(&self) {
+    pub fn fire(&self, solicited_or_error: bool) {
         let mut state = self.channel.state.lock().unwrap();
         let Some(sub) = state.subscribers.get_mut(&self.cq) else {
             return;
         };
-        if sub.armed {
+        if sub.armed && (!sub.solicited_only || solicited_or_error) {
             sub.armed = false;
             sub.pending += 1;
             state.armed -= 1;
@@ -237,6 +248,35 @@ impl Binding {
 mod tests {
     use super::*;
     #[test]
+    fn filtered_arms_survive_unsolicited_entries_and_rearming_cannot_narrow() {
+        let ch = Arc::new(Channel::default());
+        let a = ch.clone().subscribe(1, 11).unwrap();
+        let b = ch.clone().subscribe(2, 22).unwrap();
+        a.arm_for(true).unwrap();
+        b.arm().unwrap();
+        b.arm_for(true).unwrap();
+        a.fire(false);
+        b.fire(false);
+        assert_eq!(ch.get(0), Ok((2, 22)));
+        assert_eq!(ch.get(0), Err(TIMEOUT));
+        a.fire(true);
+        a.fire(true);
+        assert_eq!(ch.get(0), Ok((1, 11)));
+        assert_eq!(ch.get(0), Err(TIMEOUT));
+        a.arm_for(true).unwrap();
+        a.arm().unwrap();
+        a.fire(false);
+        assert_eq!(ch.get(0), Ok((1, 11)));
+        assert_eq!(ch.counters(), (0, 3, 3));
+        assert_eq!(a.detach(), Err(BUSY));
+        b.ack(1).unwrap();
+        a.ack(2).unwrap();
+        a.detach().unwrap();
+        b.detach().unwrap();
+        ch.destroy().unwrap();
+    }
+
+    #[test]
     fn capacity_is_reserved_on_arm_and_released_on_get() {
         let ch = Arc::new(Channel::default());
         let a = ch.clone().subscribe(77, 12).unwrap();
@@ -245,10 +285,10 @@ mod tests {
         for _ in 1..CAP {
             b.arm().unwrap();
             b.arm().unwrap();
-            b.fire();
+            b.fire(false);
         }
         assert_eq!(b.arm(), Err(FULL));
-        a.fire();
+        a.fire(false);
         assert_eq!(b.arm(), Err(FULL));
         assert_eq!(a.detach(), Err(BUSY));
         assert_eq!(b.ack(1), Err(ARG));

@@ -5,7 +5,7 @@ pub mod srq;
 pub mod verbs;
 use std::collections::VecDeque;
 use std::ops::{BitOr, Range};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -153,6 +153,25 @@ pub struct WorkRequest {
 }
 
 impl WorkRequest {
+    /// Apply a validated operation to a naturally aligned, native little-endian
+    /// word. The value returned on a failed comparison is also the old value.
+    /// The transport validates keys and length before supplying the cell.
+    pub fn atomic_rmw(self, target: &AtomicU64) -> Result<[u8; 8], Status> {
+        let prior = match self.opcode {
+            Opcode::AtomicCmpAndSwp => target
+                .compare_exchange(
+                    self.compare_add,
+                    self.swap,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .unwrap_or_else(|observed| observed),
+            Opcode::AtomicFetchAndAdd => target.fetch_add(self.compare_add, Ordering::AcqRel),
+            _ => return Err(Status::BadOpcode),
+        };
+        Ok(prior.to_le_bytes())
+    }
+
     /// The caller holds exclusive access to the validated remote word.
     /// MR data is little endian on both supported targets.
     pub fn apply_atomic(self, word: &mut [u8; 8]) -> Result<[u8; 8], Status> {
@@ -551,6 +570,58 @@ mod completion_tests {
             }
         });
         assert!(cq.poll_cq_batch(100).is_empty());
+    }
+
+    #[test]
+    fn concurrent_native_rmw_linearizes_hits_misses_and_wrapping_adds() {
+        use std::sync::Barrier;
+        let target = AtomicU64::new(u64::MAX);
+        let mem = Device.alloc_pd().register(8, Access::LOCAL_WRITE);
+        let mut wr = mem.request(0, Opcode::AtomicFetchAndAdd, 8);
+        wr.compare_add = 1;
+        let gate = Barrier::new(8);
+        let mut old = thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        (0..1024)
+                            .map(|_| u64::from_le_bytes(wr.atomic_rmw(&target).unwrap()))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        old.sort_unstable();
+        assert_eq!(old.pop(), Some(u64::MAX));
+        assert!(old.into_iter().eq(0..8191));
+        wr.opcode = Opcode::AtomicCmpAndSwp;
+        wr.compare_add = 8191;
+        wr.swap = 77;
+        let mut attempts = thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        u64::from_le_bytes(wr.atomic_rmw(&target).unwrap())
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        attempts.sort_unstable();
+        assert_eq!(attempts, [77, 77, 77, 77, 77, 77, 77, 8191]);
+        assert_eq!(target.load(Ordering::Acquire), 77);
+        wr.opcode = Opcode::Send;
+        assert_eq!(wr.atomic_rmw(&target), Err(Status::BadOpcode));
+        assert_eq!(target.load(Ordering::Acquire), 77);
     }
 
     #[test]

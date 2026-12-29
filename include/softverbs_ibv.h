@@ -24,8 +24,9 @@
  * events before destroying QPs/CQs, release all children before their parent.
  * QP caps allow up to 64 WRs and 32 SGEs per WR, no inline data. Each SGE
  * is nonempty, total payload <=4 MiB. An atomic needs one aligned 8-byte
- * segment and aligned offsets. Only ordinary (not solicited-only) one-shot
- * notifications are supported. QPs may share a receive FIFO in the same
+ * segment and aligned offsets. Invalid atomic keys, permissions, length or
+ * address complete with a zero-byte error WC. Invalid descriptor shapes are
+ * rejected by post with bad_wr. QPs may share a receive FIFO in the same
  * protection domain. Post to the SRQ instead of each attached QP. The
  * receiver CQ and qp_num are those of the QP consuming the FIFO head.
  * ERR flushes private receives to the receive CQ in order. Drain WCs
@@ -105,7 +106,7 @@ enum ibv_wr_opcode {
     IBV_WR_RDMA_WRITE=0, IBV_WR_RDMA_WRITE_WITH_IMM=1, IBV_WR_SEND=2,
     IBV_WR_RDMA_READ=4, IBV_WR_ATOMIC_CMP_AND_SWP=5, IBV_WR_ATOMIC_FETCH_AND_ADD=6
 };
-enum ibv_send_flags { IBV_SEND_FENCE=1, IBV_SEND_SIGNALED=2 };
+enum ibv_send_flags { IBV_SEND_FENCE=1, IBV_SEND_SIGNALED=2, IBV_SEND_SOLICITED=4 };
 enum ibv_wc_status {
     IBV_WC_SUCCESS=0, IBV_WC_LOC_LEN_ERR=1, IBV_WC_LOC_QP_OP_ERR=2,
     IBV_WC_LOC_PROT_ERR=4, IBV_WC_WR_FLUSH_ERR=5, IBV_WC_REM_ACCESS_ERR=10,
@@ -165,7 +166,16 @@ struct ibv_cq *ibv_create_cq(struct ibv_context *context, int cqe,
                               void *cq_context, struct ibv_comp_channel *channel,
                               int comp_vector);
 int ibv_destroy_cq(struct ibv_cq *cq);
-int ibv_req_notify_cq(struct ibv_cq *cq, int solicited_only); /* pass 0 */
+/* One-shot events. Any nonzero filter selects errors plus received SEND
+ * or WRITE_WITH_IMM with IBV_SEND_SOLICITED. Successful send WCs never
+ * match that filter. An ordinary arm widens an existing filtered arm.
+ * A CQ stays busy while events are queued or awaiting acknowledgement.
+ * An unattached channel can be destroyed while get waits, waking it
+ * with -1/EINVAL. Use get_cq_event_ms with 0 to poll or UINT32_MAX to
+ * block indefinitely. Timeouts are -1/EAGAIN without changing outputs.
+ * For 0.4.1 applications expecting nonzero filters to be rejected, set
+ * SOFTVERBS_IBV_LEGACY_NOTIFY=1 before opening their context. */
+int ibv_req_notify_cq(struct ibv_cq *cq, int solicited_only);
 int ibv_get_cq_event(struct ibv_comp_channel *channel, struct ibv_cq **cq,
                      void **cq_context);
 int sv_ibv_get_cq_event_ms(struct ibv_comp_channel *channel, struct ibv_cq **cq,

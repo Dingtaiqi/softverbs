@@ -72,6 +72,14 @@ impl Cq {
     }
 
     pub fn publish(&self, batch: impl Iterator<Item = Wc>) {
+        self.publish_batch(batch, false)
+    }
+
+    pub fn publish_receive(&self, item: Wc, solicited: bool) {
+        self.publish_batch(std::iter::once(item), solicited)
+    }
+
+    fn publish_batch(&self, batch: impl Iterator<Item = Wc>, solicited: bool) {
         let mut state = self.state.lock().unwrap();
         let before = state.pending.len();
         state.pending.extend(batch);
@@ -82,7 +90,9 @@ impl Cq {
         if state.pending.len() != before
             && let Some(b) = &self.binding
         {
-            b.fire();
+            // Only newly published WCs count. An old error still in the
+            // FIFO must not promote a later ordinary successful completion.
+            b.fire(solicited || state.pending.range(before..).any(|wc| wc.status != 0));
         }
         drop(state);
         self.ready.notify_all();
@@ -134,5 +144,42 @@ impl Cq {
             }
             state = self.ready.wait_timeout(state, remaining).unwrap().0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Channel;
+    use std::sync::Arc;
+
+    #[test]
+    fn solicited_filter_examines_only_new_completions() {
+        let ch = Arc::new(Channel::default());
+        let binding = ch.clone().subscribe(9, 17).unwrap();
+        let cq = Cq::new(12, Some(binding));
+        let success = Wc::default();
+        let failure = Wc {
+            status: 4,
+            ..success
+        };
+        cq.publish([failure].into_iter());
+        let arm = || cq.binding().unwrap().arm_for(true).unwrap();
+        arm();
+        cq.publish([success].into_iter());
+        cq.publish_receive(success, false);
+        assert_eq!(ch.get(0), Err(TIMEOUT));
+        cq.publish([success, failure, success].into_iter());
+        assert_eq!(ch.get(0), Ok((9, 17)));
+        assert_eq!(ch.get(0), Err(TIMEOUT));
+        arm();
+        cq.publish_receive(success, true);
+        cq.publish_receive(success, true);
+        assert_eq!(ch.get(0), Ok((9, 17)));
+        assert_eq!(ch.get(0), Err(TIMEOUT));
+        cq.binding().unwrap().ack(2).unwrap();
+        assert_eq!(cq.poll(12).unwrap().len(), 8);
+        cq.detach().unwrap();
+        ch.destroy().unwrap();
     }
 }

@@ -3,6 +3,22 @@
 
 This record covers the 0.3.0 tree at `0f02f7f4a61b2ef59a194c5e56e2a8b1b144ee09`. It assumes the documented two cooperating participants for each shared mapping, valid C allocations and an available OS transport. The checks exercise ordering, release and ownership under the documented contract.
 
+## 0.5.0 additions
+
+Two narrowly scoped byte-to-atomic views are used in
+[the mapped endpoint](soft-rdma-shm/src/lib.rs) and the
+[SRD2 responder](soft-rdma-net/src/v2/protocol.rs). Both issue a native
+operation only on a validated eight-byte word. Compile-time alignment
+checks cover mapped slot offsets and stride. The registry ensures
+eight-byte base alignment on initial allocation and every clone.
+The reference remains local to a single operation, with an exclusive MR
+borrow or the mapping lock held until it returns. Byte-oriented readers
+and writers use the same ownership boundary. No pointer from a C work
+request is reinterpreted as an atomic object.
+
+The inventory and numeric evidence below refer to the earlier revision
+identified in the introduction.
+
 ## Model and production checks
 
 The [integration suite](soft-rdma-shm/tests/concurrency.rs) combines a bounded, deterministic enumerator with independent runs on the production types. The enumerator models a capacity of two and five frames starting at cursor `u32::MAX - 2`. Each participant checks a cursor, copies one slot and publishes its cursor. An acquire can observe a previous release or a newer one. Repeated observations with no state change are collapsed. The producer can close after its last publication, including before the final consumer copy. Each step checks capacity, exclusive slot reuse, sequence order and eventual drain. Monotone observation and fair progress are explicit assumptions. Weak-memory compiler transformations and an indefinite sequence of identical stale reads are outside this model.

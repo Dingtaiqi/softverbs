@@ -152,6 +152,22 @@ fn receive_list(v: &Verbs, bytes: &[u8]) -> StdResult<Vec<Sge>, Status> {
         .collect()
 }
 
+// All SRD2 peers, including the mapped transport, operate on a single
+// responder-owned MR image. An ordered READ or WRITE sees the completed RMW.
+fn atomic_word(wr: WorkRequest, bytes: &mut [u8; 8]) -> StdResult<[u8; 8], Status> {
+    use std::sync::atomic::AtomicU64;
+    if cfg!(target_endian = "big") {
+        return wr.apply_atomic(bytes);
+    }
+    let ptr = bytes.as_mut_ptr().cast::<u64>();
+    debug_assert_eq!(ptr.align_offset(align_of::<AtomicU64>()), 0);
+    // SAFETY: the registry aligns every MR to eight bytes, and validates
+    // the offset and exact width. Its exclusive borrow forbids mixed access
+    // until atomic_rmw has returned and the temporary reference is gone.
+    const { assert!(align_of::<AtomicU64>() <= 8) };
+    wr.atomic_rmw(unsafe { AtomicU64::from_ptr(ptr) })
+}
+
 struct Server {
     config: CcMode,
     observer: Observer,
@@ -169,7 +185,9 @@ impl Drop for Server {
 
 impl Server {
     fn data(&mut self, qp: u32, wr: WorkRequest, payload: &[u8]) -> StdResult<Vec<u8>, Status> {
-        let result = self.verbs.execute(qp, wr, payload)?;
+        let result = self
+            .verbs
+            .execute_with_atomic(qp, wr, payload, atomic_word)?;
         self.stats.operations += 1;
         if matches!(wr.opcode, Opcode::Send | Opcode::RdmaWriteWithImm) {
             self.stats.receives += 1;

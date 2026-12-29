@@ -14,6 +14,10 @@ use soft_rdma_net::v2::RemoteSge;
 const LOCAL: i32 = Status::LocalAccessErr as i32;
 const REMOTE: i32 = Status::RemAccessErr as i32;
 
+const FENCE: u32 = 1;
+const SIGNALED: u32 = 2;
+const SOLICITED: u32 = 4;
+
 #[derive(Clone, Copy)]
 struct Span {
     user: *mut u8,
@@ -190,10 +194,10 @@ impl State {
     unsafe fn send(&mut self, qp: Ptr, wr: &SendWr) -> Result<()> {
         self.live()?;
         let q = self.qps.get(&(qp as usize)).ok_or(HANDLE)?;
-        if q.header.state != 3 || wr.flags & !3 != 0 {
+        if q.header.state != 3 || wr.flags & !(FENCE | SIGNALED | SOLICITED) != 0 {
             return Err(ARG);
         }
-        let signal = q.signal || wr.flags & 2 != 0;
+        let signal = q.signal || wr.flags & SIGNALED != 0;
         let sender = q.header.num;
         let dest = q.dest;
         let src_pd = q.header.pd;
@@ -217,16 +221,34 @@ impl State {
             6 => (Opcode::AtomicFetchAndAdd, 4),
             _ => return Err(ARG),
         };
+        let receive = matches!(op, Opcode::Send | Opcode::RdmaWriteWithImm);
+        let solicited = wr.flags & SOLICITED != 0;
+        if (solicited && !receive) || (op.is_atomic() && wr.count != 1) {
+            return Err(ARG);
+        }
+        let mut wc = Wc {
+            wr_id: wr.id,
+            qp: u64::from(sender),
+            opcode: wcop,
+            ..Wc::default()
+        };
+        let failed = |status| {
+            // A work error always completes, even for an unsignaled send.
+            tx.reserve(1)?;
+            tx.publish(std::iter::once(Wc { status, ..wc }));
+            Ok(())
+        };
         // SAFETY: caller provides a readable SGE array for this WR only.
         let list = unsafe { input(wr.list, wr.count as u32, q.cap.send_sge as usize) }?;
-        let (spans, len) = self.spans(src_pd, list, op.returns_data())?;
-        if op.is_atomic()
-            && (spans.len() != 1
-                || len != 8
-                || !spans[0].offset.is_multiple_of(8)
-                || !list[0].address.is_multiple_of(8))
-        {
-            return Err(ARG);
+        if op.is_atomic() && (list[0].length != 8 || !list[0].address.is_multiple_of(8)) {
+            return failed(1); // IBV_WC_LOC_LEN_ERR
+        }
+        let (spans, len) = match self.spans(src_pd, list, op.returns_data()) {
+            Err(LOCAL) if op.is_atomic() => return failed(4), // IBV_WC_LOC_PROT_ERR
+            result => result?,
+        };
+        if op.is_atomic() && !spans[0].offset.is_multiple_of(8) {
+            return failed(1);
         }
         let mut request = spans[0].local.request(wr.id, op, len);
         // The C union arm is chosen only by the validated opcode. Never
@@ -248,23 +270,11 @@ impl State {
             Some(self.target(target_pd, r.key, r.address, len, op))
         };
 
-        let mut wc = Wc {
-            wr_id: wr.id,
-            qp: u64::from(sender),
-            opcode: wcop,
-            ..Wc::default()
-        };
         let target = match target.transpose() {
             Ok(t) => t,
-            Err(REMOTE) => {
-                tx.reserve(1)?;
-                wc.status = 10;
-                tx.publish([wc].into_iter());
-                return Ok(());
-            }
+            Err(REMOTE) => return failed(10), // IBV_WC_REM_ACCESS_ERR
             Err(e) => return Err(e),
         };
-        let receive = matches!(op, Opcode::Send | Opcode::RdmaWriteWithImm);
         let can_receive = receive
             && match peer.srq {
                 Some(k) => !self.srqs[&k].posted.is_empty(),
@@ -364,7 +374,7 @@ impl State {
             tx.publish([wc].into_iter());
         }
         if let Some(item) = receive_wc {
-            rx.publish([item].into_iter());
+            rx.publish_receive(item, solicited);
         }
         Ok(())
     }

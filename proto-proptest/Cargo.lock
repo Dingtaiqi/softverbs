@@ -18,11 +18,11 @@ dependencies = [
 
 [[package]]
 name = "soft-rdma-core"
-version = "0.4.1"
+version = "0.5.0"
 
 [[package]]
 name = "softverbs-protocol-check"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "soft-rdma-core",
