@@ -185,18 +185,24 @@ pub(crate) fn worker(
     };
     let mut control =
         TcpStream::connect_timeout(&local(parse(port)?).into(), Duration::from_secs(4))?;
-    let io: Box<dyn Transport> = match backend {
-        "shm" => Box::new(Channel::open(peer)?),
-        "tcp" => Box::new(v2::Stream::new(control.try_clone()?)?),
-        _ => {
+    // Finish the blocking rendezvous before Stream takes sole ownership
+    // and enables nonblocking I/O on Windows. Socket clones share this flag.
+    let io: Box<dyn Transport> = if backend == "tcp" {
+        control.write_all(b"OK")?;
+        Box::new(v2::Stream::new(control)?)
+    } else {
+        let endpoint: Box<dyn Transport> = if backend == "shm" {
+            Box::new(Channel::open(peer)?)
+        } else {
             let mut s = Socket::bind(backend, local(0))?;
             s.connect(local(parse(peer)?))?;
             control.write_all(&s.local_addr()?.port().to_be_bytes())?;
             Box::new(s)
-        }
+        };
+        control.write_all(b"OK")?;
+        drop(control);
+        endpoint
     };
-    control.write_all(b"OK")?;
-    drop(control);
     let (endpoint, stats) = link(io, mode == "inject");
     let result = if let Some(qps) = mode.strip_prefix("word-replay-") {
         super::atomic::serve(endpoint, parse(qps)?, config)?

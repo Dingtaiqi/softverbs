@@ -3,6 +3,23 @@
 
 This record covers the 0.3.0 tree at `0f02f7f4a61b2ef59a194c5e56e2a8b1b144ee09`. It assumes the documented two cooperating participants for each shared mapping, valid C allocations and an available OS transport. The checks exercise ordering, release and ownership under the documented contract.
 
+## 0.6.0 Windows TCP readiness
+
+[The stream adapter](soft-rdma-net/src/v2/transport.rs) borrows its
+socket for each synchronous `WSAPoll` call. It supplies one initialized
+`WSAPOLLFD` in local storage and a bounded positive timeout. The borrowed
+socket and descriptor stay alive throughout the call. `WSAGetLastError`
+is sampled on that same thread immediately on failure. Neither call
+retains a Rust buffer or schedules a completion callback.
+
+The worker exclusively owns stream I/O and does not change blocking mode
+through a shared alias. A hangup indication can accompany readable
+data. One more nonblocking I/O attempt drains it or returns a terminal
+status. A sticky hangup cannot cause an unbounded readiness loop.
+Unit tests exercise split headers and bodies, half-close with queued data,
+write cursor advancement, shared deadline expiry, interrupted waits,
+error 997 and rejection of writes after a partially failed frame.
+
 ## 0.6.0 linked lists
 
 The [linked submission planner](softverbs-ffi/src/ibv/submit/batch.rs)

@@ -20,6 +20,30 @@ with fixed credits, V4 feedback and V5 feedback. An independent sequence
 of ACKs and losses checks the mode-specific decisions without relying on
 elapsed wall time. See [the measured workload](PROTOCOL_ROBUSTNESS.md).
 
+## TCP readiness and terminal errors
+
+A TCP frame consists of a two-byte length followed by one SRD2 packet.
+The benchmark finishes its blocking rendezvous before handing ownership
+of that socket to the single transport worker. Complete frames already
+buffered are returned immediately. A receive deadline leaves any partial
+prefix, partial body or following frame in the assembler for the next call.
+A peer half-close drains readable tail frames before reporting EOF.
+
+Microsoft Learn's *SOL_SOCKET Socket Options* entries for `SO_RCVTIMEO`
+and `SO_SNDTIMEO` describe an indeterminate connection state after a
+blocking socket operation times out. Windows TCP therefore uses
+nonblocking I/O and a bounded `WSAPoll` wait only after `WouldBlock`.
+All readiness checks and partial reads for a call share its original
+monotonic deadline. A timeout here expires a readiness wait, with no
+pending data operation. Linux keeps its socket timeout implementation.
+
+A short write advances the cursor by exactly the accepted byte count.
+On Windows all writes of one frame share a two-second budget. A failed
+write, including a timeout in the middle of a frame, ends the session.
+An ambiguous result such as Windows error 997 is never treated as
+`WouldBlock` or permission to reissue the same bytes. This transport
+rule is separate from replay of an intact SRD2 frame by the protocol.
+
 ## Contended word and latency histograms
 
 `soft-rdma-bench atomic BACKEND QPS ROUNDS` creates a responder process
