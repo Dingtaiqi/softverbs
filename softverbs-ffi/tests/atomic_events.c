@@ -106,9 +106,19 @@ static void exercise(struct ibv_context *ctx, const char *name) {
     completion(tx,qp,9,IBV_WC_SEND,IBV_WC_SUCCESS);
     completion(rx,qp,8,IBV_WC_RECV,IBV_WC_SUCCESS);
 
-    /* WRITE_WITH_IMM rings the receiver's CQ. The sender remains armed. */
+    /* Every nonzero value means solicited only. First submit an ordinary
+     * completion so a handler checking exactly 1 cannot pass by accident. */
     OK(ibv_req_notify_cq(rx,-1));
     OK(ibv_post_recv(qp,&recv,NULL));
+    send.send_flags = IBV_SEND_SIGNALED;
+    submit(qp,&send);
+    poll_empty(channel,rx,0);
+    completion(tx,qp,9,IBV_WC_SEND,IBV_WC_SUCCESS);
+    completion(rx,qp,8,IBV_WC_RECV,IBV_WC_SUCCESS);
+
+    /* WRITE_WITH_IMM consumes the retained receive arm. */
+    OK(ibv_post_recv(qp,&recv,NULL));
+    send.send_flags |= IBV_SEND_SOLICITED;
     send.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     send.imm_data = UINT32_C(0x80000007);
     send.wr.rdma.rkey = mr->rkey;
