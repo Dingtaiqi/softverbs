@@ -378,16 +378,31 @@ impl Verbs {
         if entries.len() > DEPTH - lane.posted.len() {
             return Err(Status::QueueFull);
         }
+        self.post_single_sges(&lane.posted, entries)
+    }
+
+    /// Post a complete list to the shared FIFO or leave the pool unchanged.
+    pub fn post_srq_recv_batch(&self, srq: u32, entries: &[(u64, Sge)]) -> Result<(), Status> {
+        self.post_single_sges(self.srq(srq)?, entries)
+    }
+
+    fn post_single_sges(
+        &self,
+        pool: &SharedReceiveQueue<Posted>,
+        entries: &[(u64, Sge)],
+    ) -> Result<(), Status> {
+        if entries.len() > DEPTH {
+            return Err(Status::QueueFull);
+        }
         for (_, sg) in entries {
             self.memory
                 .validate(std::slice::from_ref(sg), Opcode::Recv)?;
         }
-        lane.posted
-            .post_batch(entries.iter().map(|&(id, sg)| Posted {
-                id,
-                list: vec![sg],
-                capacity: sg.len as usize,
-            }))
+        pool.post_batch(entries.iter().map(|&(id, sg)| Posted {
+            id,
+            list: vec![sg],
+            capacity: sg.len as usize,
+        }))
     }
     pub fn poll_cq_batch(&mut self, qpn: u32, max: usize) -> Result<Vec<WorkCompletion>, Status> {
         Ok(self

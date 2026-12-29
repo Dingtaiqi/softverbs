@@ -3,6 +3,7 @@
 //! mirrors. Actual SEND, WRITE, READ and atomics execute on SRD2. A receive
 //! completion becomes visible only after the peer's returned bytes have
 //! reached the caller's registered memory.
+mod batch;
 use super::*;
 use crate::Wc;
 use soft_rdma_core::{
@@ -391,6 +392,7 @@ unsafe fn chain<T>(
     first: *mut T,
     bad: *mut *mut T,
     kind: QueueKind,
+    try_batch: unsafe fn(&mut State, Ptr, *mut T, usize) -> Result<bool>,
     mut post: impl FnMut(&mut State, &T) -> Result<*mut T>,
 ) -> i32 {
     if !bad.is_null() && check(bad, 1).is_err() {
@@ -412,10 +414,16 @@ unsafe fn chain<T>(
                 }
                 QueueKind::Shared => s.srqs.get(&key).ok_or(HANDLE)?.depth,
             };
-            let mut visited = Vec::with_capacity(max);
             if current.is_null() {
                 return Err(ARG);
             }
+            // SAFETY: the same unchanged descriptor list is valid until the
+            // posting call returns. A false result has no committed prefix.
+            if max > 1 && unsafe { try_batch(s, qp, current, max)? } {
+                current = ptr::null_mut();
+                return Ok(());
+            }
+            let mut visited = Vec::with_capacity(max);
             while !current.is_null() {
                 if visited.len() >= max {
                     return Err(FULL);
@@ -442,11 +450,15 @@ unsafe fn chain<T>(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibv_post_send(qp: Ptr, first: *mut SendWr, bad: *mut *mut SendWr) -> i32 {
+pub(super) unsafe extern "C" fn ibv_post_send(
+    qp: Ptr,
+    first: *mut SendWr,
+    bad: *mut *mut SendWr,
+) -> i32 {
     // SAFETY: the submitted list, output slot and active payloads follow
     // the C contract through the complete posting call.
     unsafe {
-        chain(qp, first, bad, QueueKind::Send, |s, w| {
+        chain(qp, first, bad, QueueKind::Send, batch::send, |s, w| {
             s.send(qp, w)?;
             Ok(w.next)
         })
@@ -461,21 +473,39 @@ pub(super) unsafe extern "C" fn ibv_post_recv(
     // SAFETY: the submitted list and output slot stay live during post,
     // and the application keeps registered destinations until their WC.
     unsafe {
-        chain(qp, first, bad, QueueKind::Receive, |s, w| {
-            s.receive(qp, w)?;
-            Ok(w.next)
-        })
+        chain(
+            qp,
+            first,
+            bad,
+            QueueKind::Receive,
+            batch::receive::<false>,
+            |s, w| {
+                s.receive(qp, w)?;
+                Ok(w.next)
+            },
+        )
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibv_post_srq_recv(srq: Ptr, first: *mut RecvWr, bad: *mut *mut RecvWr) -> i32 {
+pub(super) unsafe extern "C" fn ibv_post_srq_recv(
+    srq: Ptr,
+    first: *mut RecvWr,
+    bad: *mut *mut RecvWr,
+) -> i32 {
     // SAFETY: the caller owns the WR chain for this call and keeps the
     // registered buffers until completion or successful SRQ destruction.
     unsafe {
-        chain(srq, first, bad, QueueKind::Shared, |s, w| {
-            s.shared_receive(srq, w)?;
-            Ok(w.next)
-        })
+        chain(
+            srq,
+            first,
+            bad,
+            QueueKind::Shared,
+            batch::receive::<true>,
+            |s, w| {
+                s.shared_receive(srq, w)?;
+                Ok(w.next)
+            },
+        )
     }
 }

@@ -241,6 +241,21 @@ fn encode_receive(mut p: Vec<u8>, id: u64, sg: &[RemoteSge]) -> Result<Vec<u8>> 
     Ok(p)
 }
 
+fn receive_batch_bytes(mut p: Vec<u8>, wrs: &[(u64, RemoteSge)]) -> Result<Vec<u8>> {
+    if wrs.len() > DEPTH {
+        return Err(Status::QueueFull.into());
+    }
+    p.reserve(1 + 24 * wrs.len());
+    p.push(wrs.len() as u8);
+    for (id, s) in wrs {
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&s.rkey.to_be_bytes());
+        p.extend_from_slice(&s.offset.to_be_bytes());
+        p.extend_from_slice(&s.len.to_be_bytes());
+    }
+    Ok(p)
+}
+
 impl Client {
     pub fn connect(io: impl Transport + 'static) -> io::Result<Self> {
         Self::connect_with(io, Config::default())
@@ -369,6 +384,19 @@ impl Client {
         let mut p = vec![POST_SRQ];
         p.extend_from_slice(&srq.to_be_bytes());
         self.call(0, encode_receive(p, id, sg)?)?;
+        Ok(())
+    }
+
+    /// Up to 64 single-SGE receives. A successful call appends the entire
+    /// list, in order, to this pool. A peer without batch support replies
+    /// BadOpcode without posting any entries.
+    pub fn post_srq_recv_batch(&self, srq: u32, wrs: &[(u64, RemoteSge)]) -> Result<()> {
+        if wrs.is_empty() {
+            return Ok(());
+        }
+        let mut header = vec![POST_SRQ_BATCH];
+        header.extend_from_slice(&srq.to_be_bytes());
+        self.call(0, receive_batch_bytes(header, wrs)?)?;
         Ok(())
     }
 
@@ -509,18 +537,7 @@ impl Queue {
         if wrs.is_empty() {
             return Ok(());
         }
-        if wrs.len() > DEPTH {
-            return Err(Status::QueueFull.into());
-        }
-        let mut p = Vec::with_capacity(2 + 24 * wrs.len());
-        p.extend_from_slice(&[POST_BATCH, wrs.len() as u8]);
-        for (id, s) in wrs {
-            p.extend_from_slice(&id.to_be_bytes());
-            p.extend_from_slice(&s.rkey.to_be_bytes());
-            p.extend_from_slice(&s.offset.to_be_bytes());
-            p.extend_from_slice(&s.len.to_be_bytes());
-        }
-        self.call(p)?;
+        self.call(receive_batch_bytes(vec![POST_BATCH], wrs)?)?;
         Ok(())
     }
     /// Drain up to max remote receive completions in FIFO order.

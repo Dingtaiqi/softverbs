@@ -20,6 +20,7 @@ pub(super) const MODIFY_SRQ: u8 = 21;
 pub(super) const DESTROY_SRQ: u8 = 22;
 pub(super) const POLL_SRQ_LIMIT: u8 = 23;
 pub(super) const FLUSH_RECV: u8 = 24;
+pub(super) const POST_SRQ_BATCH: u8 = 25;
 pub(super) const MAX_MESSAGE: usize = MAX_TRANSFER + 64;
 
 #[derive(Clone, Copy)]
@@ -152,6 +153,21 @@ fn receive_list(v: &Verbs, bytes: &[u8]) -> StdResult<Vec<Sge>, Status> {
         .collect()
 }
 
+fn receive_batch(v: &Verbs, p: &[u8]) -> StdResult<Vec<(u64, Sge)>, Status> {
+    let (&count, body) = p.split_first().ok_or(Status::LocalLengthErr)?;
+    if !(1..=DEPTH).contains(&(count as usize)) || body.len() != 24 * count as usize {
+        return Err(Status::LocalLengthErr);
+    }
+    body.as_chunks::<24>()
+        .0
+        .iter()
+        .map(|e| {
+            let sge = v.receive_sge(word(e, 8), long(e, 12), word(e, 20))?;
+            Ok((long(e, 0), sge))
+        })
+        .collect()
+}
+
 // All SRD2 peers, including the mapped transport, operate on a single
 // responder-owned MR image. An ordered READ or WRITE sees the completed RMW.
 fn atomic_word(wr: WorkRequest, bytes: &mut [u8; 8]) -> StdResult<[u8; 8], Status> {
@@ -264,6 +280,10 @@ impl Server {
                 let sg = receive_list(v, &p[13..])?;
                 v.post_srq_receive(word(p, 1), long(p, 5), sg)?;
             }
+            (0, POST_SRQ_BATCH) if n >= 6 => {
+                let entries = receive_batch(v, &p[5..])?;
+                v.post_srq_recv_batch(word(p, 1), &entries)?;
+            }
             (0, MODIFY_SRQ) if n == 9 => v.modify_srq(word(p, 1), word(p, 5))?,
             (0, DESTROY_SRQ) if n == 5 => v.destroy_srq(word(p, 1))?,
             (0, POLL_SRQ_LIMIT) if n == 5 => answer.push(v.poll_srq_limit(word(p, 1))? as u8),
@@ -286,11 +306,7 @@ impl Server {
                     && (1..=DEPTH).contains(&(p[1] as usize))
                     && n == 2 + 24 * p[1] as usize =>
             {
-                let mut entries = Vec::with_capacity(p[1] as usize);
-                for entry in p[2..].as_chunks::<24>().0 {
-                    let sg = v.receive_sge(word(entry, 8), long(entry, 12), word(entry, 20))?;
-                    entries.push((long(entry, 0), sg));
-                }
+                let entries = receive_batch(v, &p[1..])?;
                 v.post_recv_batch(qp, &entries)?;
             }
             (_, POLL_BATCH) if n == 2 && (1..=DEPTH).contains(&(p[1] as usize)) => {

@@ -42,7 +42,7 @@ impl Pair {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibv_create_srq(pd: Ptr, init: *const SrqInit) -> Ptr {
+pub(super) unsafe extern "C" fn ibv_create_srq(pd: Ptr, init: *const SrqInit) -> Ptr {
     create(|| {
         with(pd, |owner, s| {
             // SAFETY: the caller keeps one initialized descriptor live through create.
@@ -114,7 +114,7 @@ extern "C" fn sv_ibv_wait_srq_event_ms(srq: Ptr, ms: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn ibv_destroy_srq(srq: Ptr) -> i32 {
+pub(super) extern "C" fn ibv_destroy_srq(srq: Ptr) -> i32 {
     op(|| {
         with(srq, |_, s| {
             let k = srq as usize;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Share the one-shot notification and FIFO implementation with sv_*.
+#[cfg(test)]
+mod batch;
 use super::*;
 
 #[unsafe(no_mangle)]
