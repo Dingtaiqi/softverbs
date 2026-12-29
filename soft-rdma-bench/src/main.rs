@@ -1,4 +1,5 @@
 //! Per-operation software RDMA microbenchmarks. See README for timing boundaries.
+mod histogram;
 mod idle;
 mod stress;
 mod verify;
@@ -105,6 +106,7 @@ impl<'a> Bench<'a> {
             p99: quantile(99),
             mbps: mpps * self.bytes as f64,
             mpps,
+            samples,
         })
     }
 
@@ -250,7 +252,25 @@ impl<'a> Bench<'a> {
             }
         }
     }
-    fn print(&self, s: Stats) {
+    fn print(&self, s: Stats, histogram: Option<&str>) -> io::Result<()> {
+        if let Some(path) = histogram {
+            // SHM reports a mean per measured group, as does the public
+            // microbenchmark. Round each mean to the nearest nanosecond.
+            let ns: Vec<u64> = s
+                .samples
+                .iter()
+                .map(|x| (x * 1000.).round() as u64)
+                .collect();
+            let label = match self.opcode {
+                Opcode::Send => "send",
+                Opcode::RdmaRead => "read",
+                _ => "write",
+            };
+            histogram::write(path, self.backend, self.mode, [(label, ns.as_slice())])?;
+            if path == "-" {
+                return Ok(());
+            }
+        }
         println!(
             "backend={} mode={} bytes={} iterations={} warmup={} batch={} p50_us={:.3} p95_us={:.3} p99_us={:.3} MB_s={:.3} Mpps={:.6} verified=true",
             self.backend,
@@ -264,7 +284,8 @@ impl<'a> Bench<'a> {
             s.p99,
             s.mbps,
             s.mpps
-        )
+        );
+        Ok(())
     }
 }
 struct Stats {
@@ -273,9 +294,15 @@ struct Stats {
     p99: f64,
     mbps: f64,
     mpps: f64,
+    samples: Vec<f64>,
 }
 
 const HELP:&str="soft-rdma-bench --metrics-json    (default: inflight shm 4096 8 64)
+    --histogram-csv FILE on inflight, pipeline, soak, run, client or atomic
+    chooses a new CSV file. Use - or omit FILE for CSV only on stdout.
+soft-rdma-bench atomic <shm|udp|rio|tcp> <qps> <rounds> [--replay] [--metrics-json] [--no-cc]
+    Each round issues one FAA then one contended CAS per QP to one word.
+    --replay suppresses replies until each QP retries both operations once.
 soft-rdma-bench cc-sim [count] [--metrics-json]
 soft-rdma-bench cc-sim <count> --compare-v5 --seed N [--metrics-json]
 soft-rdma-bench cc-net <shm|udp|rio|tcp> <count> --seed N [--metrics-json]
@@ -332,6 +359,7 @@ fn main() -> io::Result<()> {
             qd,
             rest @ ..,
         ] => stress::pipeline(mode, backend, count, qd, rest, options)?,
+        ["atomic", backend, qps, rounds] => stress::atomic(backend, qps, rounds, options)?,
         ["chaos", backend] => stress::chaos(backend, options)?,
         ["session-idle", backend, ms] => stress::session_idle(backend, ms)?,
         ["idle"] => idle::measure(1000)?,
@@ -349,7 +377,7 @@ fn main() -> io::Result<()> {
         ["shm-peer", name, access] => verify::worker(name, *access == "deny")?,
         ["run", backend, mode, bytes, n] => {
             let bench = Bench::new(backend, mode, bytes, n)?;
-            bench.print(bench.run()?);
+            bench.print(bench.run()?, options.histogram)?;
         }
         ["serve", backend, local, peer] => {
             let sock = socket(backend, local, peer)?;
@@ -363,7 +391,10 @@ fn main() -> io::Result<()> {
         }
         ["client", backend, local, peer, mode, bytes, n] => {
             let bench = Bench::new(backend, mode, bytes, n)?;
-            bench.print(bench.network(socket(backend, local, peer)?)?);
+            bench.print(
+                bench.network(socket(backend, local, peer)?)?,
+                options.histogram,
+            )?;
         }
         _ => return Err(io::Error::other(HELP)),
     }

@@ -90,18 +90,14 @@ impl Samples {
             let samples = &mut self.nanos[0];
             samples.sort_unstable();
             let n = samples.len();
-            let rank = |k: usize| samples[(k * n).div_ceil(1000) - 1] as f64 / 1000.;
+            let tails = crate::histogram::tails_json(samples);
             let workload = format!(
-                r#""iterations":{n},"qd":{qd},"peak_inflight":{peak},"payload":{},"small_bytes":{},"bytes":{},"seconds":{seconds:.6},"ops_s":{:.2},"MB_s":{:.3},"p50_us":{:.3},"p95_us":{:.3},"p99_us":{:.3},"p99_9_us":{:.3},"errors":{},"verified":true{mix}"#,
+                r#""iterations":{n},"qd":{qd},"peak_inflight":{peak},"payload":{},"small_bytes":{},"bytes":{},"seconds":{seconds:.6},"ops_s":{:.2},"MB_s":{:.3},{tails},"errors":{},"verified":true{mix}"#,
                 case.bytes,
                 opts.small.unwrap_or(case.bytes),
                 self.bytes[0],
                 n as f64 / seconds,
                 self.bytes[0] as f64 / seconds / 1e6,
-                rank(500),
-                rank(950),
-                rank(990),
-                rank(999),
                 self.errors[0]
             );
             report::metrics(backend, mode, opts, stats, peer, &[queue], &workload);
@@ -167,7 +163,7 @@ struct Case<'a> {
     count: usize,
     qd: usize,
     bytes: usize,
-    opts: Options,
+    opts: Options<'a>,
 }
 
 struct Outcome {
@@ -244,6 +240,19 @@ fn run(case: Case<'_>, report: bool) -> io::Result<()> {
             samples.errors[0],
             opts.config.congestion_control
         );
+        if let Some(path) = opts.histogram {
+            crate::histogram::write(
+                path,
+                backend,
+                mode,
+                LABELS
+                    .into_iter()
+                    .zip(samples.nanos.iter().map(Vec::as_slice)),
+            )?;
+            if path == "-" {
+                return Ok(());
+            }
+        }
         samples.report(&case, elapsed, peak, &stats, &remote, queue);
     }
     Ok(())
@@ -422,7 +431,7 @@ pub(crate) fn pipeline(
     count: &str,
     depth: &str,
     rest: &[&str],
-    opts: Options,
+    opts: Options<'_>,
 ) -> io::Result<()> {
     let count: usize = parse(count)?;
     let qd: usize = parse(depth)?;

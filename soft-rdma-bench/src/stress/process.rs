@@ -198,7 +198,9 @@ pub(crate) fn worker(
     control.write_all(b"OK")?;
     drop(control);
     let (endpoint, stats) = link(io, mode == "inject");
-    let result = if mode == "atomic" {
+    let result = if let Some(qps) = mode.strip_prefix("word-replay-") {
+        super::atomic::serve(endpoint, parse(qps)?, config)?
+    } else if mode == "atomic" {
         let (io, faults) = chaos::wrap(endpoint, true);
         let result = v2::serve_with(io, Access::ALL, config)?;
         faults.validate(true, &result)?;
@@ -259,6 +261,13 @@ impl Peer {
     }
     pub fn configured(backend: &str, config: v2::Config) -> io::Result<(Self, Client)> {
         Self::spawn(backend, "normal", None, config)
+    }
+    pub fn word_replay(
+        backend: &str,
+        qps: usize,
+        config: v2::Config,
+    ) -> io::Result<(Self, Client)> {
+        Self::spawn(backend, &format!("word-replay-{qps}"), None, config)
     }
     pub fn chaos(backend: &str, config: v2::Config) -> io::Result<(Self, Client)> {
         Self::spawn(backend, "atomic", None, config)

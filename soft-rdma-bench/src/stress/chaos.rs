@@ -133,12 +133,12 @@ impl Faults {
     }
 }
 
-pub(crate) fn chaos(backend: &str, opts: Options) -> io::Result<()> {
+pub(crate) fn chaos(backend: &str, opts: Options<'_>) -> io::Result<()> {
     warm(backend, 1)?;
     resources::measure(|| exercise(backend, opts))
 }
 
-fn exercise(backend: &str, opts: Options) -> io::Result<()> {
+fn exercise(backend: &str, opts: Options<'_>) -> io::Result<()> {
     use Opcode::*;
     let (peer, c) = Peer::chaos(backend, opts.config)?;
     let trace = peer.atomic.as_ref().unwrap();

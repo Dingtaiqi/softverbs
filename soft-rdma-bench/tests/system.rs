@@ -438,3 +438,98 @@ fn paired_v5_comparisons_match_seed_faults_and_quantiles() {
     assert_eq!(json.matches(r#""cc":"V5""#).count(), 5);
     assert_eq!(json.matches(r#""seed":8"#).count(), 10);
 }
+
+#[test]
+fn multi_qp_actual_retries_are_linearized_and_counted_once() {
+    for b in [
+        "shm",
+        "udp",
+        "tcp",
+        #[cfg(windows)]
+        "rio",
+    ] {
+        let (out, log) = run_with_log(&["atomic", b, "4", "16", "--replay", "--metrics-json"]);
+        for field in [
+            r#""verified":true"#,
+            r#""linearized":128"#,
+            r#""operations":129"#,
+            r#""cas_hits":16"#,
+            r#""cas_misses":48"#,
+            r#""final_word":80"#,
+            r#""replay_targets":8"#,
+            r#""lost_updates":0"#,
+            r#""duplicate_updates":0"#,
+        ] {
+            assert!(out.contains(field), "{out}");
+        }
+        assert!(!out.contains(r#""overlapping_waves":0"#));
+        assert!(log.contains("atomic_faults targets=8") && log.contains("identical_replies=true"));
+        assert!(log.contains("resources_after="));
+    }
+}
+
+#[test]
+fn histogram_series_have_sorted_exact_tails_and_match_counts() {
+    for (args, samples, groups) in [
+        (
+            &["inflight", "shm", "256", "32", "64", "--histogram-csv", "-"][..],
+            256,
+            7,
+        ),
+        (
+            &["pipeline", "tcp", "128", "8", "64", "--histogram-csv"],
+            128,
+            7,
+        ),
+        (
+            &["soak", "shm", "128", "32", "2", "--histogram-csv"],
+            128,
+            4,
+        ),
+        (&["atomic", "udp", "2", "32", "--histogram-csv"], 128, 3),
+        (
+            &["run", "shm", "read_lat", "64", "128", "--histogram-csv"],
+            4,
+            1,
+        ),
+    ] {
+        let out = run(args);
+        let mut lines = out.lines();
+        let header = lines.next().unwrap();
+        assert!(header.ends_with("p50_us,p90_us,p95_us,p99_us,p99_9_us,p99_99_us,max_us"));
+        let mut totals = std::collections::HashMap::new();
+        for row in lines {
+            let cols: Vec<_> = row.split(',').collect();
+            assert_eq!(cols.len(), 15);
+            let u = |idx: usize| cols[idx].parse::<u64>().unwrap();
+            let tails: Vec<_> = cols[8..]
+                .iter()
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect();
+            assert!(tails.is_sorted() && tails.iter().all(|v| v.is_finite()));
+            let e = totals
+                .entry(cols[2])
+                .or_insert((0, None, u(7), tails.clone()));
+            assert!(e.1.is_none_or(|high| high < u(3)) && u(3) <= u(4));
+            assert!(u(5) > 0);
+            e.0 += u(5);
+            e.1 = Some(u(4));
+            assert_eq!(e.0, u(6));
+            assert_eq!(e.2, u(7));
+            assert_eq!(e.3, tails);
+        }
+        assert_eq!(totals.len(), groups);
+        assert_eq!(
+            totals
+                .get("mixed")
+                .or_else(|| totals.get("read"))
+                .unwrap()
+                .0,
+            samples
+        );
+        for (c, hi, n, _) in totals.values() {
+            assert_eq!(n, c);
+            assert!(hi.is_some());
+        }
+    }
+}

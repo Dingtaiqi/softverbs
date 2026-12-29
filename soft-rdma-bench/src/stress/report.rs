@@ -5,20 +5,46 @@ use super::*;
 use v2::{Config, Metrics, simulation};
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Options {
+pub(crate) struct Options<'a> {
+    pub histogram: Option<&'a str>,
+    pub replay: bool,
     pub json: bool,
     pub config: Config,
     pub small: Option<usize>,
     pub large_every: Option<usize>,
 }
 
-impl Options {
-    pub(crate) fn parse<'a>(args: &[&'a str]) -> io::Result<(Self, Vec<&'a str>)> {
+impl<'a> Options<'a> {
+    pub(crate) fn parse(args: &[&'a str]) -> io::Result<(Self, Vec<&'a str>)> {
         let mut options = Self::default();
         let mut positional = Vec::new();
-        let mut words = args.iter().copied();
+        let mut words = args.iter().copied().peekable();
         while let Some(word) = words.next() {
             match word {
+                "--replay" => {
+                    check(!options.replay, "duplicate --replay")?;
+                    options.replay = true;
+                }
+                "--histogram-csv" => {
+                    check(options.histogram.is_none(), "duplicate --histogram-csv")?;
+                    let path = words
+                        .next_if(|s| {
+                            !s.starts_with("--")
+                                && !(positional.is_empty()
+                                    && matches!(
+                                        *s,
+                                        "inflight"
+                                            | "pipeline"
+                                            | "soak"
+                                            | "run"
+                                            | "client"
+                                            | "atomic"
+                                    ))
+                        })
+                        .unwrap_or("-");
+                    check(!path.is_empty(), "empty --histogram-csv path")?;
+                    options.histogram = Some(path);
+                }
                 "--metrics-json" => options.json = true,
                 "--no-cc" => options.config.congestion_control = false,
                 "--small-bytes" => {
@@ -41,22 +67,45 @@ impl Options {
             options.large_every.is_none() || options.small.is_some(),
             "--large-every requires --small-bytes",
         )?;
-        if positional.is_empty() && options.json {
+        if positional.is_empty() && (options.json || options.histogram.is_some()) {
             positional.extend(["inflight", "shm", "4096", "8", "64"]);
         }
         let cmd = positional.first().copied().unwrap_or_default();
         check(
+            !options.replay || cmd == "atomic",
+            "--replay requires atomic",
+        )?;
+        if let Some(path) = options.histogram {
+            check(
+                matches!(
+                    cmd,
+                    "inflight" | "pipeline" | "soak" | "run" | "client" | "atomic"
+                ),
+                "--histogram-csv requires a timed request workload",
+            )?;
+            check(
+                path != "-" || !options.json,
+                "CSV and JSON cannot both use stdout",
+            )?;
+            if path != "-" && std::fs::exists(path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "histogram file exists",
+                ));
+            }
+        }
+        check(
             options.small.is_none() || cmd == "inflight",
             "--small-bytes requires inflight",
         )?;
-        if !matches!(cmd, "inflight" | "pipeline" | "soak" | "chaos") {
+        if !matches!(cmd, "inflight" | "pipeline" | "soak" | "chaos" | "atomic") {
             check(
                 options.config.congestion_control,
-                "--no-cc requires inflight, pipeline, soak or chaos",
+                "--no-cc requires inflight, pipeline, soak, atomic or chaos",
             )?;
             check(
                 !options.json || matches!(cmd, "cc-sim" | "cc-net"),
-                "--metrics-json requires inflight, pipeline, soak, chaos, cc-net or cc-sim",
+                "--metrics-json requires inflight, pipeline, soak, chaos, atomic, cc-net or cc-sim",
             )?;
         }
         Ok((options, positional))
@@ -68,7 +117,7 @@ impl Options {
 pub(super) fn metrics(
     backend: &str,
     mode: &str,
-    opts: Options,
+    opts: Options<'_>,
     stats: &v2::Stats,
     peer: &str,
     queues: &[(u32, Metrics)],
@@ -165,6 +214,12 @@ mod tests {
             &["inflight", "--small-bytes", "64", "--large-every", "1"],
             &["inflight", "--small-bytes", "2", "--large-every", "0"],
             &["inflight", "--small-bytes", "64", "--small-bytes", "64"],
+            &["chaos", "--histogram-csv"],
+            &["inflight", "--histogram-csv", "-", "--metrics-json"],
+            &["inflight", "--histogram-csv", "", "--metrics-json"],
+            &["inflight", "--histogram-csv", "-", "--histogram-csv"],
+            &["pipeline", "--replay"],
+            &["atomic", "--replay", "--replay"],
             &["chaos", "--small-bytes"],
         ] {
             assert!(Options::parse(bad).is_err(), "{bad:?}");

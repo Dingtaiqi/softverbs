@@ -1,4 +1,6 @@
 //! Native two-process SRD2 soak and fault acceptance.
+mod atomic;
+pub(super) use atomic::atomic;
 mod chaos;
 mod compare;
 pub(super) use chaos::chaos;
@@ -162,7 +164,7 @@ struct Run<'a> {
     qps: usize,
     inject: bool,
     verbose: bool,
-    opts: Options,
+    opts: Options<'a>,
 }
 
 impl Run<'_> {
@@ -228,9 +230,31 @@ impl Run<'_> {
                 self.count / 2,
                 self.qps
             );
+            if let Some(path) = self.opts.histogram {
+                let mut groups: [Vec<u64>; 3] = Default::default();
+                for (i, &ns) in all.iter().enumerate() {
+                    groups[[0, 1, 2, 1][i % 4]].push(ns);
+                }
+                crate::histogram::write(
+                    path,
+                    self.backend,
+                    "soak",
+                    [
+                        ("mixed", all.as_slice()),
+                        ("write", &groups[0]),
+                        ("read", &groups[1]),
+                        ("send", &groups[2]),
+                    ],
+                )?;
+                if path == "-" {
+                    return Ok(());
+                }
+            }
             if self.opts.json {
+                all.sort_unstable();
+                let tails = crate::histogram::tails_json(&all);
                 let workload = format!(
-                    r#""iterations":{},"bytes":{},"seconds":{:.6},"verified":true"#,
+                    r#""iterations":{},"bytes":{},"seconds":{:.6},"verified":true,{tails}"#,
                     self.count,
                     self.count * self.size,
                     elapsed.as_secs_f64()
@@ -296,7 +320,7 @@ fn warm(backend: &str, qps: usize) -> io::Result<()> {
     .run()
 }
 
-pub(super) fn soak(backend: &str, count: &str, rest: &[&str], opts: Options) -> io::Result<()> {
+pub(super) fn soak(backend: &str, count: &str, rest: &[&str], opts: Options<'_>) -> io::Result<()> {
     let size = parse(rest.first().unwrap_or(&"256"))?;
     let qps = parse(rest.get(1).unwrap_or(&"4"))?;
     let count: usize = parse(count)?;
