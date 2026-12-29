@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # softverbs
 
-Version 0.5.0 implements software RDMA semantics on Linux and Windows x86_64.
+Version 0.6.0 implements software RDMA semantics on Linux and Windows x86_64.
 [SRD2](SRD2.md) carries SEND, READ, WRITE, WRITE_WITH_IMM, 64-bit compare
 and swap (CAS) and fetch and add (FAA) over a shared-memory channel, UDP,
 TCP or Windows Winsock Registered I/O (RIO). It supports multiple registered
@@ -10,7 +10,28 @@ one QP, scatter/gather, sliding credits for independent 4 MiB operations,
 shared receive queues, RTT-gradient feedback and selective retransmission. Use cooperating peers on a
 trusted network. This software does not implement hardware RoCE.
 
-## Version 0.5.0
+## Version 0.6.0
+
+The [C++17 owners](include/softverbs.hpp) wrap the existing library without
+adding ABI entry points. The [chain example](softverbs-ffi/tests/chains.c)
+connects four QPs to one shared receive FIFO, with one shared send CQ and
+four receive CQs subscribed to one completion channel.
+
+```sh
+soft-rdma-bench atomic shm 8 2048 --replay --metrics-json --histogram-csv atomic.csv
+soft-rdma-bench inflight udp 100000 16 64 --histogram-csv latency.csv
+softverbs-chains --rounds 256
+```
+
+Use a new filename for each export. Each measured atomic round issues a
+fetch-and-add from every QP to one target, followed by competing
+compare-and-swaps. Exactly one comparison can succeed per round. The
+benchmark checks old values, real-time ordering, returned WC identities
+and an independent final read. With `--replay` the responder drops replies
+until the requester retransmits each QP's first FAA and CAS. It compares
+the repaired response with the first byte image before releasing it.
+See [measurement details](SRD2.md#contended-word-and-latency-histograms)
+for the latency and retry accounting.
 
 The [C99 interface](include/softverbs.h) retains ABI 1 and the previous
 structure layouts. The [V5 client](softverbs-ffi/tests/v5.c) shows two
@@ -166,7 +187,7 @@ library and the following C99 checks.
 
 ```sh
 win=target/x86_64-pc-windows-gnu/release
-for test in v4 v5 ibv ibv_v5 atomic_events
+for test in v4 v5 ibv ibv_v5 atomic_events chains
 do
     gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
         -fsanitize=address,undefined -no-pie -Iinclude "softverbs-ffi/tests/$test.c" \
@@ -177,13 +198,53 @@ do
 done
 ```
 
-Run `softverbs-v4`, `softverbs-v5`, `softverbs-ibv`, `softverbs-ibv_v5` and `softverbs-atomic_events` separately for their private
+Run `softverbs-v4`, `softverbs-v5`, `softverbs-ibv`, `softverbs-ibv_v5`,
+`softverbs-atomic_events` and `softverbs-chains` separately for their private
 sessions. For an external pair, start `softverbs-v4 --serve tcp 48103`
 and then run `softverbs-ibv --connect tcp 48103` in a second terminal.
 Other matching endpoint arguments are `shm NAME`, `udp 48103 48104`
 and `rio 48103 48104`. The responder handles one session per invocation.
 The same arguments work with `softverbs-v4 --connect`. For a V5 pair use
 `softverbs-v5 --serve` and `softverbs-v5 --connect` with matching arguments.
+
+### C++17 header-only ownership
+
+Include [softverbs.hpp](include/softverbs.hpp) and link the same C library.
+Each move-only owner occupies one raw handle. Factories return an empty
+owner on failure and preserve the C error convention. Declaration order
+controls reverse destruction. The [standalone example](softverbs-ffi/tests/raii.cpp)
+covers a filtered event, one automatic acknowledgement per event object,
+a shared receive pool and an atomic old value.
+
+```cpp
+#include "softverbs.hpp"
+int main() {
+    auto list = softverbs::devices();
+    if (!list || !list.get()[0]) return 1;
+    auto ctx = softverbs::open(list.get()[0]);
+    if (!ctx) return 1;
+    auto pd = softverbs::allocate(ctx);
+    return pd ? 0 : 1;
+}
+```
+
+Remember to drain pending work before scope exit. Use `close()` to check
+for EBUSY and resolve outstanding references before retrying. A pointer
+owner with a still-busy C handle at destruction or move assignment
+terminates the program to make a lifetime error visible. Numeric
+`softverbs::session` has the original forced `sv_close` semantics.
+There is no reference-counting allocation or implicit extension of a
+registered user buffer's lifetime.
+
+```sh
+g++ -std=c++17 -pedantic-errors -Wall -Wextra -Werror -O2 -Iinclude \
+    softverbs-ffi/tests/raii.cpp -Ltarget/release -lsoftverbs \
+    -Wl,-rpath,'$ORIGIN' -o target/release/softverbs-raii
+target/release/softverbs-raii
+x86_64-w64-mingw32-g++ -std=c++17 -pedantic-errors -Wall -Wextra -Werror \
+    -O2 -Iinclude softverbs-ffi/tests/raii.cpp -L"$win" -lsoftverbs \
+    -static-libgcc -static-libstdc++ -o "$win/softverbs-raii.exe"
+```
 
 ### Using the C interface
 
@@ -245,13 +306,14 @@ int main(void) {
   for shared CQs, failed sessions and shutdown. Close all contexts and join
   all caller threads before unloading the library.
 
-## Version 0.5.0 checks
+## Version 0.6.0 checks
 
-The [protocol contract checks](PROTOCOL_ROBUSTNESS.md) run as nine tests
+The [protocol contract checks](PROTOCOL_ROBUSTNESS.md) run as twelve tests
 within `cargo test --offline --locked --workspace`. The same checks also
 run in the independent `proto-proptest` workspace. Its release program
 checks ten million SRD1 datagrams, ten million ring entries and ten million
-SRD2 batches. It then checks shared receive ownership and partial CQ
+SRD2 batches, 32,768 cached atomic responses and 4,096 contended CAS calls.
+It also checks shared receive ownership and partial CQ
 drains under fixed, V4 and V5 feedback. QP recovery runs once per test
 program. The [concurrency record](UNSAFE_AUDIT.md) gives the bounded
 model's state counts and assumptions. Loom and Miri were unavailable
@@ -299,7 +361,12 @@ Linux has no RIO backend. Selecting an unsupported backend returns an error.
   `--large-every K` for one full pair every K pairs, starting with pair zero.
   See [the timing model](SRD2.md#single-qp-pipeline) for list sizes,
   `credit_refills`, `peak_inflight` and `peak_unacked_replies`.
-* `--metrics-json` emits one JSON document on stdout for inflight, pipeline,
+* `--histogram-csv FILE` exports nonempty latency bins and exact nearest-rank
+  P50, P90, P95, P99, P99.9, P99.99 and maximum in microseconds for
+  `atomic`, `inflight`, `pipeline`, `soak`, `run` or `client`. Use a new
+  output path for simultaneous JSON and CSV. A trailing flag alone, or
+  `--histogram-csv -`, sends only the histogram to stdout.
+* `--metrics-json` emits one JSON document on stdout for inflight, pipeline, atomic,
   soak, chaos, cc-net or the congestion simulation. With no workload it runs 4,096
   mixed SHM operations at depth 8. Real workloads include session, peer,
   per-QP and workload data. Use `--no-cc` to switch off RTT feedback at both
@@ -374,10 +441,12 @@ For another checkout, set `softnd_repository` and `softnd_sha` together.
 The selected revision must supply the matching offline build tools. The
 workflow provisions the pinned inputs before building with Cargo offline.
 
-The Windows gate runs both Rust test suites, the long protocol program,
-five C99 consumers and the 4 MiB mixed workload with all four transports.
-The candidate ZIP contains the benchmark, DLL, two public headers,
-five C99 test programs, build metadata and their digests. A new
+The Windows gate runs both Rust test suites, two identical long protocol
+runs, seven C99 consumers, the C++17 owner test and the 4 MiB mixed
+workload. It checks contended replay and histogram totals on every
+transport. The pinned packaging tool accepts `softverbs.hpp`. The candidate
+ZIP contains the benchmark, DLL, protocol checker, three public headers,
+eight C and C++ test programs, build metadata and their digests. A new
 `vMAJOR.MINOR.PATCH` input requests a separate publication job. That job
 requires a successful build, verifies the exact archive and rejects a
 preexisting tag or release.
@@ -386,7 +455,7 @@ preexisting tag or release.
 
 Use the release executable for measurements. On Windows run the matching
 `soft-rdma-bench.exe`. The original `verify` and `run` commands retain their SRD1 and alias-mapping
-contracts for comparison. Use `inflight`, `pipeline`, `chaos`, `soak` and `regress` for SRD2.
+contracts for comparison. Use `atomic`, `inflight`, `pipeline`, `chaos`, `soak` and `regress` for SRD2.
 
 ```sh
 soft-rdma-bench verify

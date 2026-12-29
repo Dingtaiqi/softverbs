@@ -39,6 +39,28 @@ values. Each iteration also checks individual fields, payloads and state.
   compares every returned byte. These two operations are excluded from the
   ten-million-batch workload.
 
+## 0.6.0 reply replay and concurrency
+
+The [replay check](proto-proptest/src/replay.rs) starts four requests
+before execution, rotates their order, loses each original reply and lets
+the other QPs update the word before repairing any reply. For each
+request it injects two duplicate copies, requires a byte-exact first
+cached reply, checks ACK-only handling thereafter and presents the same
+reply twice to the requester. The second copy cannot deliver another WC.
+
+The [live-worker check](proto-proptest/src/v6.rs) holds each round at the
+responder until all four real client queues have transmitted their CAS
+requests. The release order rotates deterministically, so each lane must
+win 256 of 1,024 rounds. An independent READ verifies the final value.
+A separate shared pool rejects a 64-entry list with a stale last key,
+accepts all 64 corrected records, rejects overflow, then serves two
+queues and generates exactly one low-water event.
+
+These are fixed-order contract checks. The separate
+[contended benchmark](SRD2.md#contended-word-and-latency-histograms)
+also verifies unrestricted ordering under real two-process contention
+and actual requester retransmission timers.
+
 ## V5 compatibility
 
 The [V5 contract](proto-proptest/src/v5.rs) establishes a local SRD2 client
@@ -85,8 +107,7 @@ documented in [SRD2.md](SRD2.md#run-the-two-process-checks).
 From the repository root, use Rust and Cargo 1.100.1 with the x86-64
 Linux toolchain, the Windows GNU target, and cached `crc32fast` 1.5.0 and
 `cfg-if` 1.0.5. The root workspace uses the original five cached
-registry packages. The table records a Linux run from a clean archive
-of the 0.4.1 merge. Both workspaces passed Clippy and release builds on
+registry packages. The counts include the new 0.6.0 checks on the 0.4.1 production baseline. Both workspaces passed Clippy and release builds on
 Linux and for the cross-compiled Windows GNU target.
 
 ```sh
@@ -105,12 +126,14 @@ cmp first.log repeat.log
 sha256sum first.log repeat.log Cargo.lock proto-proptest/Cargo.lock
 ```
 
-The root workspace passed 116 tests, including nine protocol checks.
-The isolated workspace passed the same nine checks. Do not sum these
-counts. The final line of each release run was
+The 0.6.0 Linux workspace passed 131 tests including twelve protocol
+checks. The isolated workspace passed the same twelve checks. Do not sum
+these counts. The final three lines of each long run were
 
 ```text
+PASS softverbs-replay qps=4 rounds=4096 lost_replies=32768 cached=32768 duplicate_requests=65536 duplicate_replies=32768 final_word=20480 digest=227c21fa813231a9
 PASS softverbs-v5 modes=fixed,v4,v5 sessions=3 srq_receives=24 private_receives=3 limit_events=6 immediate=9 qp_recoveries=1
+PASS softverbs-v6 qps=4 cas=4096 cas_hits=1024 cas_misses=3072 final_word=1024 srq_batch=64 rx_qps=2 limit_events=1
 ```
 
 | Recorded item | Value |
@@ -118,6 +141,10 @@ PASS softverbs-v5 modes=fixed,v4,v5 sessions=3 srq_receives=24 private_receives=
 | V5 production baseline | `2613be9f58c905319195adedb7094ba63ac3849a` |
 | V4 fixture commit | `7d87379e82424a6b6d5dbfd4bc056ced63cbde12` |
 | Verified 0.4.1 merge | `f66173a3c38f47ccb900009476d73fe4cdf4ee0e` |
-| SHA-256 of each release stdout file, UTF-8 with LF | `b56c5931650584ea00839ea6628e50e5753fc3aa372b7148528149f764a22828` |
-| Main lockfile SHA-256 | `6c8defe24072ba9188e37fe7f5e51824a18ed4b74cfb59148cf3c445556a6399` |
-| Fixture lockfile SHA-256 | `012e1d19ab5d4ef2c41dc7ff3015cc8635fe6a097405580662f9929c3422b5ea` |
+| Historical 0.4.1 stdout SHA-256 | `b56c5931650584ea00839ea6628e50e5753fc3aa372b7148528149f764a22828` |
+| Historical 0.4.1 main lockfile SHA-256 | `6c8defe24072ba9188e37fe7f5e51824a18ed4b74cfb59148cf3c445556a6399` |
+| Historical 0.4.1 fixture lockfile SHA-256 | `012e1d19ab5d4ef2c41dc7ff3015cc8635fe6a097405580662f9929c3422b5ea` |
+| 0.6.0 protocol and engine revision | `c896515f886962b57f56242446df4bd71e5acdf7` |
+| 0.6.0 SHA-256 of each Linux release stdout file, UTF-8 with LF | `0b1d71251dd74dc14fc951509d37ba0fdac235617c105453d168119ce44ce46f` |
+| 0.6.0 main lockfile SHA-256 | `2e60f30d29318808f4cbece6642fd13ec6646911d8d7132f68e0d8765351e596` |
+| 0.6.0 fixture lockfile SHA-256 | `99afc7b3fdbe5851835303f3e969fad597bcaf3bcbf0578e6dc96ea748a2d0fa` |

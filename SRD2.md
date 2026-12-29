@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # SRD2 sessions
 
-Version 0.5.0 retains the SRD2 user-space protocol for trusted peers with a compatible software
+Version 0.6.0 retains the SRD2 user-space protocol for trusted peers with a compatible software
 endpoint. It runs over connected IPv4 UDP, Windows Winsock RIO, a framed TCP
 stream or a private duplex named mapping. It implements software credit
 control and reliable ordering. It provides no authentication, encryption
@@ -19,6 +19,65 @@ credits can be consumed after detaching a QP. They repeat the same verbs
 with fixed credits, V4 feedback and V5 feedback. An independent sequence
 of ACKs and losses checks the mode-specific decisions without relying on
 elapsed wall time. See [the measured workload](PROTOCOL_ROBUSTNESS.md).
+
+## Contended word and latency histograms
+
+`soft-rdma-bench atomic BACKEND QPS ROUNDS` creates a responder process
+and a single eight-byte target with only remote-read and remote-atomic
+permissions. Use 1–16 QPs, at least one round and at most 10 million
+timed operations. Each round has two waves. Every queue has its own
+submitting thread, result MR and work identity.
+
+1. All QPs add one to a common word. For a zero-based round `r` and
+   queue count `k`, the old values must be a permutation of
+   `r × (k + 1)` through `r × (k + 1) + k − 1`.
+2. Every QP compares the same next value and proposes the same increment.
+   Exactly one observes the expected old value. Every other comparison
+   succeeds as a verb but observes the successor. Comparison misses do
+   not modify the word.
+
+The coordinator records invocation and completion tickets. The ordering
+chosen by old values must respect operations that completed before another
+began. Each QP must occur exactly once in each wave. `peak_concurrent` and
+`overlapping_waves` are measured from those intervals. `peak_pending`
+is a separate transport-side high-water mark. An additional QP checks
+the final word against `ROUNDS × (QPS + 1)`. The timed count is
+`2 × QPS × ROUNDS`. Session operations include the extra verification READ.
+
+With `--replay` the responder records the first FAA and CAS reply on
+every QP. It withholds those bytes, including timer retries, until each
+corresponding request has arrived a second time from the real requester.
+The repeated request and cached response must be byte-identical. The
+client must report at least `2 × QPS` retransmissions, and the server
+must record at least that many cached atomic results. A multi-QP replay
+run fails without observed overlap. This schedule tests application-level
+repair on the real SHM, UDP, RIO and TCP transports. TCP packet loss
+below the stream layer is outside its scope.
+
+```sh
+soft-rdma-bench atomic udp 8 2048 --replay --metrics-json --histogram-csv atomic-udp.csv
+soft-rdma-bench atomic tcp 16 2048 --replay --no-cc --histogram-csv -
+soft-rdma-bench inflight shm 100000 32 64 --histogram-csv inflight.csv
+```
+
+The [histogram exporter](soft-rdma-bench/src/histogram.rs) runs after
+measurement and validates output creation. Positive values through 15 ns
+use single-nanosecond bins. Larger powers of two are subdivided into eight
+equal-width intervals. Lower and upper nanosecond bounds are inclusive.
+Only nonempty intervals are printed. `count` is the frequency, `cumulative`
+the inclusive running count and `samples` the total for that opcode. Each
+row repeats exact nearest-rank P50, P90, P95, P99, P99.9, P99.99 and maximum
+in microseconds, computed from the original samples before binning. Small
+samples make P99.99 indistinguishable from the maximum.
+
+The mixed row and per-opcode rows describe the same calls. Never sum both.
+The inflight timer runs from first transmission through ordered scatter,
+and pipeline repeats the batch barrier time for each WR. Soak and atomic
+time synchronous submit. Atomic throughput includes synchronization and
+history verification, while individual WR samples exclude those costs.
+Legacy `run` and `client` use the existing group means rounded to nanoseconds,
+including up to 32 operations per grouped SHM measurement. Warm-up and
+the independent final READ do not enter the histogram.
 
 ## Run the two-process checks
 
@@ -212,7 +271,7 @@ Pure jitter or isolated packet loss may show little benefit from feedback.
 
 ### Paired V4 and V5 measurements
 
-Version 0.5.0 keeps V4 as the default. Use `Client::connect_mode` and
+Version 0.6.0 keeps V4 as the default. Use `Client::connect_mode` and
 `serve_mode` or `serve_observed_mode` with `CcMode::V5` at both ends.
 The C selector is `SV_CC_V5`. Fixed and V5 mode together are rejected.
 There is no new header field or mode negotiation.
@@ -522,6 +581,14 @@ the indicated fields. Existing single-byte OPEN remains the private RQ form.
 | 22, DESTROY_SRQ | SRQ (4) | Empty |
 | 23, POLL_SRQ_LIMIT | SRQ (4) | Consumed one pending event (1, zero or one) |
 | 24, FLUSH_RECV on a data QP | Empty | Number of private receives retired (1) |
+| 25, POST_SRQ_BATCH on QP zero | SRQ (4), count (1), 1–64 records of WR ID (8), rkey (4), offset (8), length (4) | Empty |
+
+`Client::post_srq_recv_batch` adds this operation in 0.6.0. The responder
+validates every input and available pool capacity before appending in
+FIFO order. A rejected request leaves the previous queue contents intact.
+The RC adapter can therefore submit the same list by the scalar prefix
+path on a definite work rejection, including BadOpcode from an older
+peer. A transport failure never retries as a different operation.
 
 A session has at most 16 shared queues. Depth is 1–64 and limit is
 0–depth. A successful dequeue from limit to limit minus one queues one

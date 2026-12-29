@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # softverbs architecture
 
-Version 0.5.0 is a user-space, two-peer research transport. The data path is written in
+Version 0.6.0 is a user-space, two-peer research transport. The data path is written in
 Rust. Neither hardware verbs nor a kernel driver are required.
 
 ```text
@@ -191,9 +191,40 @@ until CQ space is available. RESET requires draining previous completions.
 Reactivation uses INIT, RTR and RTS in order. An individual QP error never
 flushes a shared receive pool. Transport loss invalidates the session.
 
+### Linked WR aggregation
+
+The [C adapter](softverbs-ffi/src/ibv/submit/batch.rs) plans bounded
+single-SGE lists before committing them. Private receive chains use
+POST_BATCH. Shared receives use the equivalent all-or-none
+[POST_SRQ_BATCH](SRD2.md#shared-receive-queues-and-private-rq-drain).
+The slot limit, posted records, local covers and caller lifetimes remain
+attached to their original queue or pool.
+
+Eligible SEND chains use three ordered calls, an aggregate SEND,
+POLL_BATCH and an aggregate READ of the mirror results. The receiver
+publishes completions only after copying the corresponding returned bytes.
+A shared CQ retains alternating send and receive order for signaled WRs.
+A filtered arm is evaluated for each receive. The transport test
+[captures the actual batches](softverbs-ffi/src/ibv/completions/batch.rs)
+to distinguish coalescing from a scalar loop with the same final WCs.
+
+A chain falls back before execution when a short queue, unusable descriptor,
+large aggregate, overlapping source and target, dependency or mixed opcode
+requires the original prefix semantics. A detected scalar post failure
+returns the first bad node and earlier completions stay available.
+Once a batch can have affected the peer, a transport error retires the
+session. The adapter does not submit a second copy as individual WRs.
+
+The [C++17 owners](include/softverbs.hpp) store exactly one raw pointer or
+one numeric session ID. Ownership moves without incrementing a reference
+count. The caller controls dependency order and can check `close()` before
+destroying a busy object. An event owner acknowledges one delivered event
+on its originating CQ. The underlying library still allocates and
+synchronizes its own resources.
+
 ## Reliable sessions
 
-[SRD2](SRD2.md) is shared by the inflight, pipeline, chaos, soak and regression
+[SRD2](SRD2.md) is shared by the atomic, inflight, pipeline, chaos, soak and regression
 commands. The `soft-rdma-core` crate owns `Registry`, `Verbs` and the `Transport`
 trait. The `soft-rdma-net::v2` module owns the protocol and worker, with a
 connected UDP or RIO socket, a framed TCP stream or a `soft-rdma-shm::Channel`

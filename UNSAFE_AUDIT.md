@@ -3,6 +3,17 @@
 
 This record covers the 0.3.0 tree at `0f02f7f4a61b2ef59a194c5e56e2a8b1b144ee09`. It assumes the documented two cooperating participants for each shared mapping, valid C allocations and an available OS transport. The checks exercise ordering, release and ownership under the documented contract.
 
+## 0.6.0 linked lists
+
+The [linked submission planner](softverbs-ffi/src/ibv/submit/batch.rs)
+borrows initialized caller descriptors and captures checked MR spans.
+It never retains the list nodes after posting returns. The C contract
+keeps the actual receive ranges live while posted. Traversal stops at
+the declared queue limit even for a cyclic list. Descriptors and payloads
+must reside in valid application storage. Timed C++ waiters use the same
+C ownership rules. The [TCP adapter test](softverbs-ffi/src/ibv/completions/batch.rs)
+keeps independent arrays alive through all post, poll and cleanup calls.
+
 ## 0.5.0 additions
 
 Two narrowly scoped byte-to-atomic views are used in

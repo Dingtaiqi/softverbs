@@ -17,7 +17,7 @@ name: Stage softverbs Windows x64 release
         description: Full commit ID of that checkout
         required: false
         type: string
-        default: '5dbef30069f7e8f40c99a91bb3e1eb3ea39ef27c'
+        default: '0d8470b321a3fb2a1e81049e4383f778a783853d'
 permissions:
   contents: read
 
@@ -63,7 +63,7 @@ jobs:
           if ($resolved -ne $env:SOFTND_SHA) { throw 'Unexpected SoftND revision' }
           "SOFTND_ROOT=$(Join-Path $PWD '_provider')" >> $env:GITHUB_ENV
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-gnu
-          & '.\_provider\tools\prepare-offline.ps1' -LockFile '.\Cargo.lock' -Destination "$env:RUNNER_TEMP\inputs" -AllowDownload
+          & '.\_provider\tools\prepare-offline.ps1' -LockFile @('.\Cargo.lock','.\proto-proptest\Cargo.lock') -Destination "$env:RUNNER_TEMP\inputs" -AllowDownload
           "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
           rustc -Vv
       - name: Check and compile the workspace
@@ -72,28 +72,67 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           & '.\_provider\tools\use-gnu-x64.ps1'
           $target = 'x86_64-pc-windows-gnu'
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+              "--remap-path-prefix=$PWD=.",
+              "--remap-path-prefix=$env:RUNNER_TEMP=build",
+              "--remap-path-prefix=$env:USERPROFILE=toolchain",
+              "-C", "link-arg=-Wl,--no-insert-timestamp"
+          ) -join [char]31
           cargo fmt --all --check
           cargo fmt --manifest-path proto-proptest/Cargo.toml --check
           cargo clippy --manifest-path proto-proptest/Cargo.toml --all-targets --target $target --offline --locked -- -D warnings
           cargo test --manifest-path proto-proptest/Cargo.toml --target $target --offline --locked
-          cargo run --manifest-path proto-proptest/Cargo.toml --target $target --release --offline --locked
+          $one = @(cargo run --quiet --manifest-path proto-proptest/Cargo.toml --target-dir target --target $target --release --offline --locked)
+          $two = @(cargo run --quiet --manifest-path proto-proptest/Cargo.toml --target-dir target --target $target --release --offline --locked)
+          if ($one.Count -ne 6 -or ($one -join "|") -cne ($two -join "|") -or
+              !($one -match '^PASS softverbs-replay .*cached=32768 ') -or
+              !($one -match '^PASS softverbs-v6 .*cas_hits=1024 ')) {
+              throw 'Incomplete or inconsistent protocol run'
+          }
+          $one
           cargo clippy --workspace --all-targets --target $target --offline --locked -- -D warnings
           cargo build --workspace --release --target $target --offline --locked
           cargo test --workspace --release --target $target --offline --locked -- --test-threads=2
-      - name: Compile and exercise the C99 consumers and all four local transports
+      - name: Exercise C99, C++17 and contended atomics over all four transports
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           & '.\_provider\tools\use-gnu-x64.ps1'
           $bin = Join-Path $PWD 'target\x86_64-pc-windows-gnu\release'
-          $files = @("$bin\soft-rdma-bench.exe", "$bin\softverbs.dll", 'include\softverbs.h', 'include\softverbs_ibv.h')
-          foreach ($case in 'c99','v4','ibv','v5','ibv_v5') {
+          $files = @("$bin\soft-rdma-bench.exe", "$bin\softverbs.dll", "$bin\softverbs-protocol-check.exe",
+                     'include\softverbs.h', 'include\softverbs_ibv.h', 'include\softverbs.hpp')
+          foreach ($case in 'c99','v4','ibv','v5','ibv_v5','atomic_events','chains') {
               $exe = Join-Path $bin "softverbs-$case.exe"
-              & gcc.exe '-std=c99' -pedantic -Wall -Wextra -Werror -O2 -static-libgcc '-Wl,--no-insert-timestamp' -Iinclude "softverbs-ffi/tests/$case.c" "-L$bin" -lsoftverbs -o $exe
+              & gcc.exe '-std=c99' -pedantic-errors -Wall -Wextra -Werror -O2 -static-libgcc '-Wl,--no-insert-timestamp' -Iinclude "softverbs-ffi/tests/$case.c" "-L$bin" -lsoftverbs -o $exe
               & $exe
               $files += $exe
           }
+          $cpp = Join-Path $bin 'softverbs-raii.exe'
+          & g++.exe '-std=c++17' -pedantic-errors -Wall -Wextra -Werror -O2 -static-libgcc '-static-libstdc++' '-Wl,--no-insert-timestamp' -Iinclude 'softverbs-ffi/tests/raii.cpp' "-L$bin" -lsoftverbs -o $cpp
+          & $cpp
+          $files += $cpp
+          & "$bin\softverbs-chains.exe" --rounds 128
           foreach ($backend in 'shm','udp','rio','tcp') {
+              $path = Join-Path $env:RUNNER_TEMP "atomic-$backend.csv"
+              $atomic = & "$bin\soft-rdma-bench.exe" atomic $backend 4 256 --replay --metrics-json --histogram-csv $path | ConvertFrom-Json
+              $w = $atomic.workload
+              if (!$w.verified -or $w.errors -ne 0 -or $w.linearized -ne 2048 -or
+                  $w.final_word -ne 1280 -or $w.cas_hits -ne 256 -or $w.cas_misses -ne 768 -or
+                  $w.peak_concurrent -lt 2 -or $w.overlapping_waves -lt 1 -or
+                  $w.lost_updates -ne 0 -or $w.duplicate_updates -ne 0 -or
+                  $atomic.session.retransmits -lt 8 -or $atomic.peer.atomic_replays -lt 8) {
+                  throw "Invalid atomic results on $backend"
+              }
+              $bins = Import-Csv -LiteralPath $path
+              foreach ($op in 'mixed','faa','cas') {
+                  $series = @($bins | Where-Object { $_.opcode -eq $op })
+                  $expected = if ($op -eq 'mixed') { 2048 } else { 1024 }
+                  if (!$series.Count -or [int]$series[-1].cumulative -ne $expected -or
+                      ($series | Measure-Object count -Sum).Sum -ne $expected -or
+                      [double]$series[-1].p99_99_us -gt [double]$series[-1].max_us) {
+                      throw "Invalid latency histogram on $backend"
+                  }
+              }
               $run = & "$bin\soft-rdma-bench.exe" inflight $backend 256 32 4194304 --small-bytes 64 --metrics-json | ConvertFrom-Json
               if (!$run.workload.verified -or $run.workload.errors -ne 0 -or $run.workload.bytes -ne 402659840 -or $run.credit_refills -ne 128) {
                   throw "Incomplete 4 MiB transfer on $backend"
@@ -128,7 +167,9 @@ jobs:
 
           expected = {
               "soft-rdma-bench.exe", "softverbs.dll",
-              "softverbs.h", "softverbs_ibv.h",
+              "softverbs.h", "softverbs_ibv.h", "softverbs.hpp",
+              "softverbs-protocol-check.exe", "softverbs-raii.exe",
+              "softverbs-atomic_events.exe", "softverbs-chains.exe",
               "softverbs-c99.exe", "softverbs-v4.exe",
               "softverbs-ibv.exe", "softverbs-v5.exe", "softverbs-ibv_v5.exe",
               "BUILD-INFO.log",
