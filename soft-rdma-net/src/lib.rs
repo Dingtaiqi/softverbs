@@ -348,3 +348,7 @@ mod contract_data;
 #[cfg(test)]
 #[path = "../../proto-proptest/src/v5.rs"]
 mod v5_contracts;
+
+#[cfg(test)]
+#[path = "../../proto-proptest/src/v6.rs"]
+mod v6_contracts;

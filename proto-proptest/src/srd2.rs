@@ -274,3 +274,5 @@ mod checks {
         assert!(!requester.lane.busy() && !responder.lane.busy());
     }
 }
+
+include!("replay.rs");
