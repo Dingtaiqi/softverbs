@@ -29,13 +29,31 @@ buffered are returned immediately. A receive deadline leaves any partial
 prefix, partial body or following frame in the assembler for the next call.
 A peer half-close drains readable tail frames before reporting EOF.
 
-Microsoft Learn's *SOL_SOCKET Socket Options* entries for `SO_RCVTIMEO`
-and `SO_SNDTIMEO` describe an indeterminate connection state after a
-blocking socket operation times out. Windows TCP therefore uses
-nonblocking I/O and a bounded `WSAPoll` wait only after `WouldBlock`.
-All readiness checks and partial reads for a call share its original
-monotonic deadline. A timeout here expires a readiness wait, with no
-pending data operation. Linux keeps its socket timeout implementation.
+Microsoft Learn's [SOL_SOCKET options](https://learn.microsoft.com/en-us/windows/win32/winsock/sol-socket-socket-options)
+describe an indeterminate connection state after a blocking socket
+operation times out. Windows TCP therefore uses nonblocking I/O.
+Each stream registers one [read and close event](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaeventselect).
+A direct receive runs first. After `WouldBlock` the worker waits for the
+event, [enumerates and clears the recorded indications](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnetworkevents)
+and checks actual read progress. A stale indication is harmless. An
+ordinary wait timeout leaves no data operation pending. Linux retains
+the socket timeout implementation without allocating event objects.
+
+When close or read failure accompanies readable bytes, the worker saves
+the terminal indication before rechecking the original deadline. Complete
+buffered frames and readable tail bytes are delivered first. When both
+bits are present, this adapter prioritizes the recorded close error, then
+the read error, then a clean EOF. Only signaled slots count. An actual
+receive error overrides the indication. A confirmed end is stable across
+calls without another read or wait. Errors that would otherwise resemble
+a recoverable wait timeout or interruption use `ConnectionAborted` with
+the underlying socket error as the inner cause. A clean read half-close
+does not disable an independent write.
+
+A blocked write uses [WSAPoll](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll)
+for writable readiness. Each read or write keeps its original monotonic
+budget through interruptions and partial progress. The protocol retry
+timers are independent of the readiness mechanism.
 
 A short write advances the cursor by exactly the accepted byte count.
 On Windows all writes of one frame share a two-second budget. A failed

@@ -5,20 +5,34 @@ This record covers the 0.3.0 tree at `0f02f7f4a61b2ef59a194c5e56e2a8b1b144ee09`.
 
 ## 0.6.0 Windows TCP readiness
 
-[The stream adapter](soft-rdma-net/src/v2/transport.rs) borrows its
-socket for each synchronous `WSAPoll` call. It supplies one initialized
-`WSAPOLLFD` in local storage and a bounded positive timeout. The borrowed
-socket and descriptor stay alive throughout the call. `WSAGetLastError`
-is sampled on that same thread immediately on failure. Neither call
-retains a Rust buffer or schedules a completion callback.
+[The stream adapter](soft-rdma-net/src/v2/transport.rs) gives one worker
+exclusive ownership of each Windows TCP stream after the handshake.
+[WSAEventSelect](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaeventselect)
+sets nonblocking mode and registers `FD_READ | FD_CLOSE` with one owned
+event. Registration failure drops the event immediately. Destruction
+disassociates the socket while both handles are live. The socket then
+drops before the single `WSACloseEvent` call. No waiter can outlive the
+exclusive receive or own a separate copy of the event.
 
-The worker exclusively owns stream I/O and does not change blocking mode
-through a shared alias. A hangup indication can accompany readable
-data. One more nonblocking I/O attempt drains it or returns a terminal
-status. A sticky hangup cannot cause an unbounded readiness loop.
-Unit tests exercise split headers and bodies, half-close with queued data,
-write cursor advancement, shared deadline expiry, interrupted waits,
-error 997 and rejection of writes after a partially failed frame.
+[WSAWaitForMultipleEvents](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsawaitformultipleevents)
+receives the address of one live handle and a bounded non-alertable wait.
+[WSAEnumNetworkEvents](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnetworkevents)
+uses the registered event and a local record to consume notifications
+and reset the signal atomically. No data buffer is loaned to the wait.
+Cached read errors and clean half-close notifications survive a deadline
+and complete buffered tail frames. Actual receive failures, including
+error 997, end the read path without resubmission.
+
+Writes that encounter backpressure borrow the socket for one bounded
+`WSAPoll` call with a single initialized local descriptor. Winsock errors
+are read on the calling thread immediately on failure. A partial failed
+frame prevents subsequent submission or reception on that stream.
+
+[Contract tests](soft-rdma-net/src/v2/transport/event_tests.rs) script
+notification order, partial data, deadlines and terminal precedence.
+The Windows suite exercises real event clearing, rearming, fragmented
+input and reverse writes after half-close. A separate process measures
+handle counts across 128 connection lifetimes after eight warm-ups.
 
 ## 0.6.0 linked lists
 

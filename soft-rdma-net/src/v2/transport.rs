@@ -37,12 +37,12 @@ fn remaining(start: Instant, limit: Duration) -> io::Result<Duration> {
 // A timeout on a blocking Winsock stream can leave the connection state
 // indeterminate. A readiness timeout has no pending I/O or borrowed buffer.
 #[cfg(windows)]
-fn wait_ready(socket: &TcpStream, write: bool, left: Duration) -> io::Result<bool> {
+fn wait_writable(socket: &TcpStream, left: Duration) -> io::Result<bool> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
-        POLLERR, POLLHUP, POLLNVAL, POLLOUT, POLLRDNORM, WSAGetLastError, WSAPOLLFD, WSAPoll,
+        POLLERR, POLLHUP, POLLNVAL, POLLOUT, WSAGetLastError, WSAPOLLFD, WSAPoll,
     };
-    let events = if write { POLLOUT } else { POLLRDNORM };
+    let events = POLLOUT;
     let mut entry = WSAPOLLFD {
         fd: socket.as_raw_socket() as _,
         events,
@@ -57,8 +57,8 @@ fn wait_ready(socket: &TcpStream, write: bool, left: Duration) -> io::Result<boo
     match unsafe { WSAPoll(&mut entry, 1, ms) } {
         0 => Err(ErrorKind::TimedOut.into()),
         1 if entry.revents & POLLNVAL != 0 => Err(ErrorKind::InvalidInput.into()),
-        // Even a hangup may have readable tail bytes. Let recv/send report
-        // its own final status once, and never spin on a sticky indication.
+        // A sticky error can provide one final send result. Never poll
+        // indefinitely if the socket remains unable to make progress.
         1 if entry.revents & (POLLERR | POLLHUP) != 0 => Ok(true),
         1 if entry.revents & events != 0 => Ok(false),
         -1 => {
@@ -66,6 +66,225 @@ fn wait_ready(socket: &TcpStream, write: bool, left: Duration) -> io::Result<boo
             Err(Error::from_raw_os_error(unsafe { WSAGetLastError() }))
         }
         _ => Err(ErrorKind::InvalidData.into()),
+    }
+}
+
+// Only the Windows stream stores this state. Scripted tests exercise the
+// same notification and deadline rules on either host.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadEnd {
+    Eof,
+    Os(i32),
+    Kind(ErrorKind),
+}
+
+#[cfg(any(windows, test))]
+impl ReadEnd {
+    fn from_io(error: &Error) -> Self {
+        error
+            .raw_os_error()
+            .map_or(Self::Kind(error.kind()), Self::Os)
+    }
+
+    fn error(self) -> Error {
+        let err = match self {
+            Self::Eof => return ErrorKind::UnexpectedEof.into(),
+            Self::Os(code) => Error::from_raw_os_error(code),
+            Self::Kind(kind) => Error::from(kind),
+        };
+        // read_frame treats these kinds as recoverable readiness misses.
+        // An event or socket failure is terminal. Retain its OS code as
+        // the inner error even when testing a Winsock code on Linux.
+        if matches!(
+            err.kind(),
+            ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::WouldBlock
+        ) || matches!(self, Self::Os(10060 | 10004 | 10035))
+        {
+            Error::new(ErrorKind::ConnectionAborted, err)
+        } else {
+            err
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn terminal_from_events(close: (bool, i32), read: (bool, i32)) -> Option<ReadEnd> {
+    // Project policy for combined notifications. A close error takes
+    // precedence, followed by a read error, followed by a clean FIN.
+    match (close, read) {
+        ((true, code), _) if code != 0 => Some(ReadEnd::Os(code)),
+        (_, (true, code)) if code != 0 => Some(ReadEnd::Os(code)),
+        ((true, _), _) => Some(ReadEnd::Eof),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+enum ReadState {
+    #[default]
+    Open,
+    // The event was consumed but more bytes may already be readable.
+    Tail(ReadEnd),
+    // EOF or a socket error was confirmed. Do not issue further reads.
+    End(ReadEnd),
+}
+
+#[cfg(any(windows, test))]
+impl ReadState {
+    fn finish(&mut self, end: ReadEnd) -> io::Result<usize> {
+        *self = Self::End(end);
+        Err(end.error())
+    }
+
+    fn read(
+        &mut self,
+        mut remaining: impl FnMut() -> io::Result<Duration>,
+        mut recv: impl FnMut() -> io::Result<usize>,
+        mut wait: impl FnMut(Duration) -> io::Result<Option<ReadEnd>>,
+    ) -> io::Result<usize> {
+        if let Self::End(end) = *self {
+            return Err(end.error());
+        }
+        loop {
+            remaining()?;
+            match recv() {
+                Ok(0) => {
+                    return self.finish(match *self {
+                        Self::Tail(end) => end,
+                        _ => ReadEnd::Eof,
+                    });
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if let Self::Tail(end) = *self {
+                        return self.finish(end);
+                    }
+                    match wait(remaining()?) {
+                        // Remember a terminal indication before rechecking
+                        // the deadline. A complete buffered frame still wins.
+                        Ok(Some(end)) => *self = Self::Tail(end),
+                        Ok(None) => {}
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) if e.kind() == ErrorKind::TimedOut && e.raw_os_error().is_none() => {
+                            return Err(e);
+                        }
+                        Err(e) => return self.finish(ReadEnd::from_io(&e)),
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                // A real recv error (including 997) supersedes a pending
+                // event indication. Never issue the operation again.
+                Err(e) => return self.finish(ReadEnd::from_io(&e)),
+            }
+        }
+    }
+}
+
+// One reusable read event per socket. The worker tries a direct recv
+// before waiting and always confirms readiness using recv again.
+#[cfg(windows)]
+mod readable {
+    use super::*;
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Networking::WinSock::{
+            FD_CLOSE, FD_CLOSE_BIT, FD_READ, FD_READ_BIT, WSA_INVALID_EVENT, WSA_WAIT_FAILED,
+            WSA_WAIT_TIMEOUT, WSACloseEvent, WSACreateEvent, WSAEVENT, WSAEnumNetworkEvents,
+            WSAEventSelect, WSAGetLastError, WSANETWORKEVENTS, WSAWaitForMultipleEvents,
+        },
+    };
+
+    pub(super) struct ReadEvent(WSAEVENT);
+
+    fn last_error() -> Error {
+        // SAFETY: the calling thread owns this Winsock error slot.
+        Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    }
+
+    impl ReadEvent {
+        pub(super) fn register(socket: &TcpStream) -> io::Result<Self> {
+            // SAFETY: the event is paired with WSACloseEvent on every path.
+            let raw = unsafe { WSACreateEvent() };
+            if raw == WSA_INVALID_EVENT {
+                return Err(last_error());
+            }
+            let event = Self(raw);
+            // SAFETY: the event and socket are live and owned by this worker.
+            // Stream::drop removes the association before closing the event.
+            if unsafe {
+                WSAEventSelect(
+                    socket.as_raw_socket() as _,
+                    raw,
+                    (FD_READ | FD_CLOSE) as i32,
+                )
+            } != 0
+            {
+                return Err(last_error());
+            }
+            Ok(event)
+        }
+
+        pub(super) fn wait_signal(&self, left: Duration) -> io::Result<()> {
+            let ms = left
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .clamp(1, u128::from(u32::MAX - 1)) as u32;
+            let handle = self.0 as HANDLE;
+            // SAFETY: a single valid event handle remains live for this bounded
+            // synchronous wait. No asynchronous callback or I/O is submitted.
+            match unsafe { WSAWaitForMultipleEvents(1, &handle, 0, ms, 0) } {
+                WSA_WAIT_TIMEOUT => return Err(ErrorKind::TimedOut.into()),
+                WSA_WAIT_FAILED => return Err(last_error()),
+                0 => {}
+                _ => return Err(ErrorKind::InvalidData.into()),
+            }
+            Ok(())
+        }
+        pub(super) fn wait(
+            &self,
+            socket: &TcpStream,
+            left: Duration,
+        ) -> io::Result<Option<ReadEnd>> {
+            self.wait_signal(left)?;
+            let mut events = WSANETWORKEVENTS::default();
+            // SAFETY: the same connected socket and event stay live. Enumeration
+            // consumes the accumulated record and clears the signal atomically.
+            if unsafe { WSAEnumNetworkEvents(socket.as_raw_socket() as _, self.0, &mut events) }
+                != 0
+            {
+                return Err(last_error());
+            }
+            // A stale read notification may already have been consumed by the
+            // fast path. A close may still have bytes to return before EOF.
+            let mask = events.lNetworkEvents as u32;
+            Ok(terminal_from_events(
+                (
+                    mask & FD_CLOSE != 0,
+                    events.iErrorCode[FD_CLOSE_BIT as usize],
+                ),
+                (mask & FD_READ != 0, events.iErrorCode[FD_READ_BIT as usize]),
+            ))
+        }
+    }
+    impl Drop for ReadEvent {
+        fn drop(&mut self) {
+            // SAFETY: this wrapper owns one event and has no active waiter.
+            unsafe {
+                WSACloseEvent(self.0);
+            }
+        }
+    }
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the socket and event are owned by Stream and live until
+            // after this drop method returns. The sole reader has stopped.
+            unsafe {
+                WSAEventSelect(self.socket.as_raw_socket() as _, 0, 0);
+            }
+        }
     }
 }
 
@@ -127,6 +346,10 @@ fn send_frame(
 /// The peer worker owns all I/O. Do not read or write through a second handle.
 pub struct Stream {
     socket: TcpStream,
+    #[cfg(windows)]
+    readable: readable::ReadEvent,
+    #[cfg(windows)]
+    read_state: ReadState,
     // A single read can contain a prefix, payload and multiple following
     // frames. Preserve leftovers across timeout boundaries. At most one
     // incomplete wire frame ever needs to be compacted.
@@ -141,12 +364,17 @@ pub struct Stream {
 impl Stream {
     pub fn new(socket: TcpStream) -> io::Result<Self> {
         socket.set_nodelay(true)?;
+        // WSAEventSelect also sets the socket to nonblocking mode.
         #[cfg(windows)]
-        socket.set_nonblocking(true)?;
+        let readable = readable::ReadEvent::register(&socket)?;
         #[cfg(not(windows))]
         socket.set_write_timeout(Some(WRITE_BUDGET))?;
         Ok(Self {
             socket,
+            #[cfg(windows)]
+            readable,
+            #[cfg(windows)]
+            read_state: ReadState::default(),
             buffer: Box::new([0; 16 * 1024]),
             head: 0,
             end: 0,
@@ -188,7 +416,7 @@ impl Transport for Stream {
                 send_frame(
                     frame,
                     |bytes| output.write(bytes),
-                    |left| wait_ready(socket, true, left),
+                    |left| wait_writable(socket, left),
                 )
             }
             #[cfg(not(windows))]
@@ -215,8 +443,6 @@ impl Transport for Stream {
                     return Ok(n);
                 }
             }
-            #[cfg(windows)]
-            remaining(started, timeout)?;
             #[cfg(not(windows))]
             {
                 let period = timeout_ms(remaining(started, timeout)?);
@@ -234,11 +460,10 @@ impl Transport for Stream {
             #[cfg(not(windows))]
             let n = self.socket.read(target)?;
             #[cfg(windows)]
-            let n = nonblocking(
-                started,
-                timeout,
+            let n = self.read_state.read(
+                || remaining(started, timeout),
                 || (&self.socket).read(target),
-                |duration| wait_ready(&self.socket, false, duration),
+                |duration| self.readable.wait(&self.socket, duration),
             )?;
             if n == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
@@ -500,3 +725,6 @@ mod stream_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod event_tests;
